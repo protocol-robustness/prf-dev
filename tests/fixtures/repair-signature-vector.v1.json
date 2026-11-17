@@ -1,0 +1,32 @@
+{
+  "canonical_intent": "evidence-record",
+  "note": "Test-only public key and signature vector; its private key was discarded.",
+  "payload_digest": "sha256:061ed85e1b543d4a8b3cd33fb4b04d7ca32dfdd0bab275ea136d9ef685fc1b07",
+  "record": {
+    "authority_claim": false,
+    "authorization_id": "repair-vector-001",
+    "expires_at": "2099-01-01T00:00:00Z",
+    "governance_signatures": [],
+    "operations": [
+      "rewrite_local_git_history_metadata: vector"
+    ],
+    "repository_id": "vector-repo",
+    "schema": "repair-authorization.v1",
+    "snapshot_root": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+    "source_ref": "refs/heads/candidate",
+    "source_revision": "1111111111111111111111111111111111111111",
+    "target_ref": "refs/heads/candidate",
+    "target_revision": "2222222222222222222222222222222222222222",
+    "trust_policy_root": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+  },
+  "schema": "prf-dev.repair-signature-vector.v1",
+  "signature": {
+    "file": "repair-signature-vector.v1.sig",
+    "namespace": "repair-authorizer",
+    "payload_digest": "sha256:061ed85e1b543d4a8b3cd33fb4b04d7ca32dfdd0bab275ea136d9ef685fc1b07",
+    "principal": "vector-authorizer",
+    "signed_at": "2026-01-01T00:00:00Z"
+  },
+  "signature_sha256": "30bd68288b3c79f26a9ff170ebe3fd354fa12016cd26a721721a5de75e636a7c",
+  "trusted_public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIxkKj/8FdiLRPSoz3yOc/CM+DSjGgRe8tOAjlgc9HLn"
+}

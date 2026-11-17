@@ -33,7 +33,22 @@
     "repositories": {
       "type": "array",
       "items": {
-        "type": "object"
+        "type": "object",
+        "required": ["repository_id", "available"],
+        "properties": {
+          "repository_id": {"type": "string"},
+          "available": {"type": "boolean"},
+          "git_commit": {"type": "string"},
+          "git_tree": {"type": "string"},
+          "working_tree_clean": {"type": "boolean"},
+          "working_tree_evidence": {"$ref": "#/$defs/working_tree_evidence"},
+          "identity": {"type": "object"},
+          "component_lock_inputs": {"type": "object", "additionalProperties": {"type": ["string", "null"]}},
+          "jj_change_id": {"type": "string"},
+          "jj_commit_id": {"type": "string"},
+          "jj_operation_id": {"type": "string"},
+          "jj_observation": {"type": "string"}
+        }
       }
     },
     "toolchain_sources": {
@@ -66,6 +81,32 @@
         "null"
       ],
       "pattern": "^sha256:[0-9a-f]{64}$"
+    }
+  },
+  "$defs": {
+    "working_tree_evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status_sha256", "tracked_patch_sha256", "index_patch_sha256", "untracked_files", "manifest_root"],
+      "properties": {
+        "status_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "tracked_patch_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "index_patch_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "manifest_root": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "untracked_files": {"type": "array", "items": {"$ref": "#/$defs/untracked_file"}}
+      }
+    },
+    "untracked_file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "kind", "mode"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1},
+        "kind": {"enum": ["file", "symlink"]},
+        "mode": {"type": "integer"},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "target_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
     }
   }
 }

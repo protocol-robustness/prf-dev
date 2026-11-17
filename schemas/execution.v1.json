@@ -4,24 +4,70 @@
   "title": "Repair execution evidence v1 (PRO-90 interoperable view)",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "repository_id", "snapshot_root", "authorization_root", "source_revision", "target_revision", "operations", "operation_ids", "commands", "before_tree", "after_tree", "evidence", "evidence_manifest_root", "signature"],
+  "required": ["schema", "repository_id", "snapshot_root", "authorization_root", "executed_at", "source_ref", "target_ref", "source_revision", "target_revision", "operations", "operation_ids", "before_refs", "after_refs", "commands", "before_tree", "after_tree", "conflicts", "exceptions", "evidence", "evidence_manifest_root", "source_mapping", "verification_results", "limitations", "signature"],
   "properties": {
     "schema": {"const": "repair-execution.v1"},
     "repository_id": {"type": "string"},
     "snapshot_root": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
     "authorization_root": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "executed_at": {"type": "string", "format": "date-time"},
+    "source_ref": {"type": "string"},
+    "target_ref": {"type": "string"},
     "source_revision": {"type": "string"},
     "target_revision": {"type": "string"},
     "operations": {"type": "array", "items": {"type": "string"}},
     "operation_ids": {"type": "array", "items": {"type": "string"}},
-    "commands": {"type": "array", "items": {"type": "object"}},
+    "before_refs": {"$ref": "#/$defs/ref_state"},
+    "after_refs": {"$ref": "#/$defs/ref_state"},
+    "commands": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/command"}},
     "before_tree": {"type": "string"},
     "after_tree": {"type": "string"},
+    "conflicts": {"type": "array", "items": {"type": "string"}},
+    "exceptions": {"type": "array", "items": {"type": "string"}},
     "evidence_manifest_root": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
-    "source_mapping": {"type": "array", "items": {"type": "object"}},
-    "verification_results": {"type": "array", "items": {"type": "object"}},
+    "source_mapping": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/source_mapping"}},
+    "verification_results": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/verification_result"}},
     "limitations": {"type": "array", "items": {"type": "string"}},
     "evidence": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["path", "sha256"], "properties": {"path": {"type": "string"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}},
     "signature": {"$ref": "authorization.v1.json#/$defs/signature"}
+  },
+  "$defs": {
+    "ref_state": {
+      "type": "array",
+      "items": {"type": "object", "additionalProperties": false, "required": ["ref", "revision"], "properties": {"ref": {"type": "string"}, "revision": {"type": "string"}}}
+    },
+    "command": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["argv", "exit_code", "stdout_sha256", "stderr_sha256"],
+      "properties": {
+        "argv": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        "exit_code": {"type": "integer"},
+        "stdout_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "stderr_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "source_mapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_revision", "target_revision", "source_tree", "target_tree", "disposition"],
+      "properties": {
+        "source_revision": {"type": "string"},
+        "target_revision": {"type": "string"},
+        "source_tree": {"type": "string"},
+        "target_tree": {"type": "string"},
+        "disposition": {"enum": ["rewritten", "omitted", "preserved"]}
+      }
+    },
+    "verification_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "status", "evidence_path"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "status": {"enum": ["passed", "failed", "unknown"]},
+        "evidence_path": {"type": "string", "minLength": 1}
+      }
+    }
   }
 }

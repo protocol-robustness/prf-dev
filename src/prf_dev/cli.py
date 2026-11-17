@@ -8,8 +8,9 @@ import os
 from pathlib import Path
 import re
 
-from prf_dev.integration import IntegrationError, JJRepository, audit_workspaces as integration_audit_workspaces, preflight as integration_preflight, promote as integration_promote, verify as integration_verify, trigger as integration_trigger
+from prf_dev.integration import IntegrationError, JJRepository, audit_workspaces as integration_audit_workspaces, preflight as integration_preflight, promote as integration_promote, verify as integration_verify, trigger as integration_trigger, sync_main as integration_sync_main
 from prf_dev.routine import RoutineError, submission as routine_submission, review as routine_review, staging as routine_staging, verify as routine_verify
+from prf_dev.agent_auth import AgentAuthError, issue_challenge as issue_agent_challenge, verify_response as verify_agent_response
 import shutil
 import subprocess
 import sys
@@ -177,6 +178,50 @@ def _git(repo: Path, *args: str) -> str:
     return run(["git", "-C", str(repo), *args], timeout=30)
 
 
+def _git_bytes(repo: Path, *args: str) -> bytes:
+    try:
+        result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
+                                timeout=60, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise PrfDevError(f"could not run git {args[0]}: {exc}") from exc
+    if result.returncode:
+        detail = result.stderr.decode(errors="replace").strip() or f"exit {result.returncode}"
+        raise PrfDevError(f"git {args[0]} failed: {detail}")
+    return result.stdout
+
+
+def _working_tree_evidence(repo: Path, config: dict) -> dict:
+    """Digest tracked/index diffs and enumerate every non-ignored untracked file."""
+    status = _git_bytes(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    tracked_patch = _git_bytes(repo, "diff", "--binary", "HEAD")
+    index_patch = _git_bytes(repo, "diff", "--cached", "--binary")
+    paths = _git_bytes(repo, "ls-files", "--others", "--exclude-standard", "-z")
+    entries = []
+    for raw_path in filter(None, paths.split(b"\0")):
+        rel = os.fsdecode(raw_path)
+        lexical = repo / rel
+        resolved = lexical.resolve(strict=True)
+        if repo.resolve() not in resolved.parents:
+            raise PrfDevError(f"untracked path escapes repository: {rel}")
+        metadata = lexical.lstat()
+        if lexical.is_symlink():
+            target = os.fsencode(os.readlink(lexical))
+            entry = {"path": rel, "kind": "symlink", "mode": metadata.st_mode & 0o777,
+                     "target_sha256": hashlib.sha256(target).hexdigest()}
+        elif lexical.is_file():
+            entry = {"path": rel, "kind": "file", "mode": metadata.st_mode & 0o777,
+                     "sha256": hashlib.sha256(lexical.read_bytes()).hexdigest()}
+        else:
+            raise PrfDevError(f"unsupported untracked filesystem object: {rel}")
+        entries.append(entry)
+    manifest = {"status_sha256": hashlib.sha256(status).hexdigest(),
+                "tracked_patch_sha256": hashlib.sha256(tracked_patch).hexdigest(),
+                "index_patch_sha256": hashlib.sha256(index_patch).hexdigest(),
+                "untracked_files": entries}
+    manifest["manifest_root"] = canonical_hash(manifest, config)
+    return manifest
+
+
 def cmd_snapshot(args: argparse.Namespace) -> int:
     config = load_config()
     repositories = config.get("repositories", {})
@@ -200,11 +245,13 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
             continue
         revision = _git(path, "rev-parse", "HEAD")
         tree = _git(path, "rev-parse", "HEAD^{tree}")
-        dirty = bool(_git(path, "status", "--porcelain=v1", "--untracked-files=all"))
+        worktree_evidence = _working_tree_evidence(path, config)
+        dirty = bool(_git_bytes(path, "status", "--porcelain=v1", "-z", "--untracked-files=all"))
         if args.strict and dirty:
             raise PrfDevError(f"strict snapshot rejects dirty checkout: {repo_id}")
         record = {"repository_id": repo_id, "available": True, "git_commit": revision,
-                  "git_tree": tree, "working_tree_clean": not dirty}
+                  "git_tree": tree, "working_tree_clean": not dirty,
+                  "working_tree_evidence": worktree_evidence}
         if repo_id not in catalog["repositories"]:
             raise PrfDevError(f"configured repository is absent from the public catalog: {repo_id}")
         record["identity"] = catalog["repositories"][repo_id]
@@ -321,6 +368,94 @@ def _verify_ssh_signature(*, digest: str, principal: str, signature: Path, names
         timeout=30, input_text=digest)
 
 
+def cmd_repair_sign(args: argparse.Namespace) -> int:
+    """Sign a repair record digest with an explicit OpenSSH Ed25519 key.
+
+    This creates a credential signature only. Trust, role, scope, expiry, and
+    separation are enforced later by the offline verifier against external
+    trust material.
+    """
+    key_path = _assert_private_key_custody(Path(args.key))
+    input_path = Path(args.record).expanduser()
+    record = _load_json(input_path)
+    output = Path(args.output).expanduser()
+    if output.is_symlink() or output.exists():
+        raise PrfDevError(f"refusing to overwrite repair record: {output}")
+    output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    signature_path = output.with_name(output.name + ".sig")
+    if signature_path.is_symlink() or signature_path.exists():
+        raise PrfDevError(f"refusing to overwrite repair signature: {signature_path}")
+
+    role_by_kind = {"authorization": "repair-authorizer",
+                    "execution": "repair-executor",
+                    "review": "independent-reviewer",
+                    "publication-authorization": "publication-authorizer"}
+    if args.kind == "governance-approval":
+        if "signature" in record or not record.get("authority_claim"):
+            raise PrfDevError("governance approval requires an unsigned authority-bearing authorization")
+        _check_schema({**record, "signature": {"principal": "pending", "namespace": "pending",
+            "payload_digest": "sha256:" + "0" * 64, "file": "pending.sig",
+            "signed_at": "2000-01-01T00:00:00Z"}}, "authorization.v1.json")
+        if len(record.get("governance_signatures", [])) >= 3:
+            raise PrfDevError("authorization already has the required three governance signatures")
+        payload = _governance_payload(record)
+        role = "governance-member"
+    else:
+        role = role_by_kind[args.kind]
+        if "signature" in record:
+            raise PrfDevError("record is already signed")
+        schema_by_kind = {"authorization": "authorization.v1.json",
+                          "execution": "execution.v1.json", "review": "review.v1.json",
+                          "publication-authorization": "publication-authorization.v1.json"}
+        placeholder = {"principal": args.signer, "namespace": role,
+                       "payload_digest": "sha256:" + "0" * 64,
+                       "file": signature_path.name,
+                       "signed_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")}
+        _check_schema({**record, "signature": placeholder}, schema_by_kind[args.kind])
+        if args.kind in {"authorization", "publication-authorization"}:
+            expiry = dt.datetime.fromisoformat(record["expires_at"].replace("Z", "+00:00"))
+            if expiry <= dt.datetime.now(dt.timezone.utc):
+                raise PrfDevError("cannot sign an expired authorization")
+            if (args.kind == "authorization" and record.get("authority_claim")
+                    and len(record.get("governance_signatures", [])) < 3):
+                raise PrfDevError("authority-bearing authorization needs three governance signatures before authorizer signing")
+        payload = record
+
+    config = load_config()
+    digest = canonical_hash(payload, config)
+    signed_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    with tempfile.TemporaryDirectory(prefix="prf-dev-repair-sign-") as raw:
+        temp = Path(raw)
+        message = temp / "payload"
+        message.write_text(digest, encoding="utf-8")
+        run(["ssh-keygen", "-Y", "sign", "-f", str(key_path),
+             "-n", role, str(message)], cwd=temp, timeout=60)
+        signature_bytes = message.with_name("payload.sig").read_bytes()
+    signature_fd = os.open(signature_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(signature_fd, "wb") as stream:
+        stream.write(signature_bytes)
+        stream.flush()
+        os.fsync(stream.fileno())
+    signature = {"principal": args.signer, "namespace": role, "payload_digest": digest,
+                 "file": signature_path.name, "signed_at": signed_at}
+    if args.kind == "governance-approval":
+        result = {**record, "governance_signatures": [*record.get("governance_signatures", []), signature]}
+    else:
+        result = {**record, "signature": signature}
+    output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(output, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(result, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    print(json.dumps({"record": str(output), "signature": str(signature_path),
+                      "principal": args.signer, "namespace": role,
+                      "payload_digest": digest}, sort_keys=True))
+    return 0
+
+
 def _load_json(path: Path) -> dict:
     if path.is_symlink() or not path.is_file():
         raise PrfDevError(f"expected regular, non-symlink file: {path}")
@@ -338,8 +473,139 @@ def _record_digest(record: dict, config: dict) -> str:
     return canonical_hash(unsigned, config)
 
 
+def _assert_private_key_custody(key_path: Path, *, repository: Path | None = None) -> Path:
+    """Require repair signing keys outside Git stores and configured agent workspaces."""
+    lexical = key_path.expanduser()
+    if lexical.is_symlink() or not lexical.is_file():
+        raise PrfDevError("repair signing key must be an existing regular non-symlink file")
+    key = lexical.resolve(strict=True)
+    if key.stat().st_mode & 0o077:
+        raise PrfDevError("repair signing key permissions must exclude group and other access")
+    roots = []
+    for variable in ("SYMPHONY_WORKSPACES_ROOT", "SYMPHONY_WORKSPACE_ROOT",
+                     "SYMPHONY_CURRENT_WORKSPACE"):
+        value = os.environ.get(variable)
+        if value:
+            root = Path(value).expanduser().resolve()
+            if root.exists():
+                roots.append(root)
+    if repository is not None:
+        roots.append(repository.expanduser().resolve())
+    for root in roots:
+        if key == root or root in key.parents:
+            raise PrfDevError(f"repair signing key must be outside Git checkouts and agent workspaces: {root}")
+
+    env = {name: value for name, value in os.environ.items()
+           if name in {"HOME", "PATH", "LANG", "LC_ALL", "GIT_TERMINAL_PROMPT"}}
+    try:
+        worktree = subprocess.run(["git", "-C", str(key.parent), "rev-parse", "--show-toplevel"],
+                                  text=True, capture_output=True, timeout=10, check=False, env=env)
+        if worktree.returncode == 0:
+            repo_root = Path(worktree.stdout.strip()).resolve()
+            if key == repo_root or repo_root in key.parents:
+                raise PrfDevError(f"repair signing key must be stored outside Git checkouts: {repo_root}")
+            return key
+        git_dir = subprocess.run(["git", "-C", str(key.parent), "rev-parse", "--absolute-git-dir"],
+                                 text=True, capture_output=True, timeout=10, check=False, env=env)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise PrfDevError(f"cannot confirm repair signing key is outside Git: {exc}") from exc
+    if git_dir.returncode == 0:
+        git_root = Path(git_dir.stdout.strip()).resolve()
+        if key == git_root or git_root in key.parents:
+            raise PrfDevError(f"repair signing key must be stored outside Git object stores: {git_root}")
+    elif "not a git repository" not in (worktree.stderr + git_dir.stderr).lower():
+        raise PrfDevError("cannot confirm repair signing key is outside Git")
+    return key
+
+
+def _governance_payload(authorization: dict) -> dict:
+    """Return the authorization body each governance member approves.
+
+    Governance signatures must bind the actual authority-bearing decision,
+    while avoiding a circular dependency on the signatures themselves.
+    """
+    return {key: value for key, value in authorization.items()
+            if key not in {"signature", "governance_signatures"}}
+
+
+def _validate_execution_claims(authorization: dict, execution: dict) -> None:
+    """Check report structure that can be compared with prior authorization."""
+    for field in ("source_ref", "target_ref", "source_revision", "target_revision"):
+        if execution.get(field) != authorization.get(field):
+            raise PrfDevError(f"execution {field} differs from authorization")
+    if execution.get("operations") != authorization.get("operations"):
+        raise PrfDevError("execution operations exceed or differ from authorization")
+    executed_at = dt.datetime.fromisoformat(execution["executed_at"].replace("Z", "+00:00"))
+    authorization_expiry = dt.datetime.fromisoformat(authorization["expires_at"].replace("Z", "+00:00"))
+    authorization_signed_at = dt.datetime.fromisoformat(
+        authorization["signature"]["signed_at"].replace("Z", "+00:00"))
+    if executed_at > authorization_expiry or executed_at < authorization_signed_at:
+        raise PrfDevError("execution timestamp is outside the signed authorization window")
+
+    def ref_map(field: str) -> dict[str, str]:
+        result: dict[str, str] = {}
+        for item in execution[field]:
+            ref, revision = item["ref"], item["revision"]
+            if ref in result:
+                raise PrfDevError(f"execution {field} contains duplicate ref: {ref}")
+            result[ref] = revision
+        return result
+
+    before = ref_map("before_refs")
+    after = ref_map("after_refs")
+    if before.get(authorization["source_ref"]) != authorization["source_revision"]:
+        raise PrfDevError("execution before_refs does not bind the authorized source ref and revision")
+    if after.get(authorization["target_ref"]) != authorization["target_revision"]:
+        raise PrfDevError("execution after_refs does not bind the authorized target ref and revision")
+    for ref in (before.keys() | after.keys()) - {authorization["target_ref"]}:
+        if before.get(ref) != after.get(ref):
+            raise PrfDevError(f"execution changed ref outside the authorized target ref: {ref}")
+
+    if not execution.get("operation_ids") or any(not item for item in execution["operation_ids"]):
+        raise PrfDevError("execution must record nonempty JJ operation IDs")
+    if len(set(execution["operation_ids"])) != len(execution["operation_ids"]):
+        raise PrfDevError("execution contains duplicate JJ operation IDs")
+    if any(command["exit_code"] != 0 for command in execution["commands"]):
+        raise PrfDevError("execution report contains a failed command")
+    if execution.get("conflicts"):
+        raise PrfDevError("execution report contains unresolved conflicts")
+    if any(item["status"] != "passed" for item in execution["verification_results"]):
+        raise PrfDevError("execution report contains a failed or unknown verification result")
+    metadata_only = any(item.startswith("rewrite_local_git_history_metadata")
+                        for item in authorization["operations"])
+    if metadata_only:
+        if execution["before_tree"] != execution["after_tree"]:
+            raise PrfDevError("metadata-only history repair changed the source tree")
+        if any(item["source_tree"] != item["target_tree"]
+               for item in execution["source_mapping"]):
+            raise PrfDevError("metadata-only history repair changed a mapped commit tree")
+
+
+def _emit_verification_result(value: dict, output: str | None, *, evidence_dir: Path | None = None) -> int:
+    serialized = json.dumps(value, indent=2, sort_keys=True) + "\n"
+    if output:
+        lexical = Path(output).expanduser()
+        if lexical.is_symlink():
+            raise PrfDevError("verification report output may not be a symlink")
+        path = lexical.resolve()
+        if evidence_dir is not None and (path == evidence_dir or evidence_dir in path.parents):
+            raise PrfDevError("final verification report must be stored outside the evidence bundle")
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError as exc:
+            raise PrfDevError(f"refusing to overwrite verification report: {path}") from exc
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(serialized)
+            stream.flush()
+            os.fsync(stream.fileno())
+    print(serialized, end="")
+    return 0
+
+
 def _check_signature(record: dict, bundle: Path, trust: dict, config: dict, role: str,
-                     used_principals: set[str], now: dt.datetime, scope: dict) -> None:
+                     used_principals: set[str], now: dt.datetime, scope: dict,
+                     *, action_time: dt.datetime | None = None) -> None:
     sig = record.get("signature")
     if not isinstance(sig, dict):
         raise PrfDevError(f"missing required {role} signature")
@@ -352,12 +618,17 @@ def _check_signature(record: dict, bundle: Path, trust: dict, config: dict, role
         raise PrfDevError(f"unsupported or malformed public key for principal {principal}")
     if principal in used_principals:
         raise PrfDevError(f"signer role collision: {principal}")
+    signed_at = sig.get("signed_at")
+    signed_instant = dt.datetime.fromisoformat(signed_at.replace("Z", "+00:00")) if signed_at else now
+    if signed_instant > now:
+        raise PrfDevError(f"{role} signature is dated in the future")
     for field in ("valid_from", "valid_until"):
         bound = key.get(field)
         if bound:
             instant = dt.datetime.fromisoformat(bound.replace("Z", "+00:00"))
-            if (field == "valid_from" and instant > now) or (field == "valid_until" and instant <= now):
-                raise PrfDevError(f"principal key is not valid now: {principal}")
+            if ((field == "valid_from" and instant > signed_instant)
+                    or (field == "valid_until" and instant <= signed_instant)):
+                raise PrfDevError(f"principal key was not valid at signature time: {principal}")
     for field, values in (("repositories", [scope.get("repository_id")]),
                           ("refs", [scope.get("source_ref"), scope.get("target_ref")]),
                           ("operations", scope.get("operations", []))):
@@ -366,15 +637,10 @@ def _check_signature(record: dict, bundle: Path, trust: dict, config: dict, role
             raise PrfDevError(f"principal is outside its trusted {field} scope: {principal}")
     if sig.get("namespace") != role:
         raise PrfDevError(f"signature namespace does not match role {role}")
-    signed_at = sig.get("signed_at")
-    if signed_at:
-        signed_instant = dt.datetime.fromisoformat(signed_at.replace("Z", "+00:00"))
-        if signed_instant > now:
-            raise PrfDevError(f"{role} signature is dated in the future")
     expires = record.get("expires_at")
     if expires:
         expiry = dt.datetime.fromisoformat(expires.replace("Z", "+00:00"))
-        if expiry <= now:
+        if expiry <= (action_time or now):
             raise PrfDevError(f"{role} record has expired")
     digest = _record_digest(record, config)
     expected = sig.get("payload_digest")
@@ -390,6 +656,319 @@ def _check_signature(record: dict, bundle: Path, trust: dict, config: dict, role
         _verify_ssh_signature(digest=digest, principal=principal, signature=signature,
                               namespace=role, public_key=public_key, tempdir=Path(raw))
     used_principals.add(principal)
+
+
+def _verify_authorization_signatures(authorization: dict, bundle: Path, trust: dict,
+                                    config: dict, scope: dict, now: dt.datetime,
+                                    used_principals: set[str],
+                                    *, action_time: dt.datetime | None = None) -> None:
+    _check_signature(authorization, bundle, trust, config, "repair-authorizer",
+                     used_principals, now, scope, action_time=action_time)
+    if not authorization.get("authority_claim", False):
+        return
+    threshold = trust.get("governance_threshold")
+    if threshold != 3:
+        raise PrfDevError("authority-bearing acceptance requires the independently configured three-member threshold")
+    signatures = authorization.get("governance_signatures", [])
+    if len(signatures) < threshold:
+        raise PrfDevError("authority-bearing acceptance requires three governance signatures")
+    principals = set()
+    for signature in signatures:
+        principal = signature.get("principal")
+        if principal in principals or principal in used_principals:
+            raise PrfDevError("governance approval identities must be distinct")
+        principals.add(principal)
+        governance_record = {**_governance_payload(authorization), "signature": signature}
+        _check_signature(governance_record, bundle, trust, config, "governance-member",
+                         used_principals, now, scope, action_time=action_time)
+    if len(principals) < threshold:
+        raise PrfDevError("authority-bearing acceptance requires the independently configured three-member threshold")
+
+
+def cmd_repair_preflight(args: argparse.Namespace) -> int:
+    """Verify a prior signed authorization and exact current source state."""
+    config = load_config()
+    authorization_path = Path(args.authorization).expanduser()
+    authorization = _load_json(authorization_path)
+    _check_schema(authorization, "authorization.v1.json")
+    trust = _load_json(Path(args.trust_policy).expanduser())
+    _check_schema(trust, "trust-policy.v1.json")
+    policy_root = canonical_hash(trust, config)
+    if authorization.get("trust_policy_root") != policy_root:
+        raise PrfDevError("authorization is not bound to the independently supplied trust policy")
+
+    snapshot = _load_json(Path(args.snapshot).expanduser())
+    _check_schema(snapshot, "workspace-snapshot.v1.json")
+    snapshot_root = snapshot.get("snapshot_root")
+    snapshot_body = {key: value for key, value in snapshot.items() if key != "snapshot_root"}
+    if not snapshot_root or canonical_hash(snapshot_body, config) != snapshot_root:
+        raise PrfDevError("workspace snapshot commitment mismatch")
+    _verify_worktree_manifests(snapshot_body, config)
+    if authorization.get("snapshot_root") != snapshot_root:
+        raise PrfDevError("authorization does not bind the supplied workspace snapshot")
+    if authorization.get("source_ref") != authorization.get("target_ref"):
+        raise PrfDevError("repair preflight v1 supports a single ref rewrite; source_ref must equal target_ref")
+
+    repo = Path(args.repo).expanduser().resolve()
+    if not repo.is_dir():
+        raise PrfDevError(f"repository checkout does not exist: {repo}")
+    ref = authorization["source_ref"]
+    if not ref.startswith("refs/") or _git(repo, "check-ref-format", ref) != "":
+        raise PrfDevError("authorization ref is not a valid fully qualified Git ref")
+    current_revision = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+    current_tree = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{current_revision}^{{tree}}")
+    if current_revision != authorization["source_revision"]:
+        raise PrfDevError("current source ref differs from the authorized source revision")
+
+    repo_records = [item for item in snapshot.get("repositories", [])
+                    if item.get("repository_id") == authorization["repository_id"]]
+    if len(repo_records) != 1 or not repo_records[0].get("available"):
+        raise PrfDevError("workspace snapshot does not identify exactly one available target repository")
+    repo_record = repo_records[0]
+    if (repo_record.get("git_commit") != current_revision
+            or repo_record.get("git_tree") != current_tree):
+        raise PrfDevError("workspace snapshot commit/tree differs from the current source ref")
+    expected_worktree = repo_record.get("working_tree_evidence")
+    if not expected_worktree or _working_tree_evidence(repo, config) != expected_worktree:
+        raise PrfDevError("current worktree does not match the snapshot evidence")
+
+    now = dt.datetime.now(dt.timezone.utc)
+    scope = {"repository_id": authorization["repository_id"],
+             "source_ref": authorization["source_ref"],
+             "target_ref": authorization["target_ref"],
+             "operations": authorization["operations"]}
+    used: set[str] = set()
+    _verify_authorization_signatures(authorization, authorization_path.parent, trust,
+                                     config, scope, now, used)
+    print(json.dumps({"schema": "repair-preflight.v1", "status": "authorized-for-execution",
+                      "repository_id": authorization["repository_id"],
+                      "ref": ref, "source_revision": current_revision,
+                      "source_tree": current_tree, "target_revision": authorization["target_revision"],
+                      "snapshot_root": snapshot_root, "trust_policy_root": policy_root,
+                      "authorizer": authorization["signature"]["principal"],
+                      "claim_boundary": "authorization and current source state verified; no rewrite was executed"},
+                     indent=2, sort_keys=True))
+    return 0
+
+
+def _remote_ref(repo: Path, remote: str, ref: str) -> str | None:
+    result = subprocess.run(["git", "-C", str(repo), "ls-remote", "--refs", remote, ref],
+                            capture_output=True, timeout=60, check=False)
+    if result.returncode:
+        detail = result.stderr.decode(errors="replace").strip() or f"exit {result.returncode}"
+        raise PrfDevError(f"cannot inspect remote ref {ref}: {detail}")
+    matches = []
+    for line in result.stdout.decode("utf-8", errors="strict").splitlines():
+        fields = line.split("\t")
+        if len(fields) == 2 and fields[1] == ref:
+            matches.append(fields[0])
+    if len(matches) > 1:
+        raise PrfDevError(f"remote returned duplicate entries for {ref}")
+    return matches[0] if matches else None
+
+
+def _validate_publication_executor(*, repo: Path, principal: str, key: Path, trust: dict,
+                                   config: dict, scope: dict, used: set[str]) -> None:
+    key = _assert_private_key_custody(key, repository=repo)
+    if principal in used:
+        raise PrfDevError("publication authorizer and executor must be distinct")
+    body = {"repository_id": scope["repository_id"], "source_ref": scope["source_ref"],
+            "target_ref": scope["target_ref"], "operations": scope["operations"],
+            "challenge": hashlib.sha256(os.urandom(32)).hexdigest()}
+    digest = canonical_hash(body, config)
+    with tempfile.TemporaryDirectory(prefix="prf-dev-publication-keycheck-") as raw:
+        bundle = Path(raw)
+        payload = bundle / "challenge"
+        payload.write_text(digest, encoding="utf-8")
+        run(["ssh-keygen", "-Y", "sign", "-f", str(key.expanduser()),
+             "-n", "publication-executor", str(payload)], cwd=bundle, timeout=60)
+        signature_file = payload.with_name(payload.name + ".sig")
+        signature_file.rename(bundle / "challenge.sig")
+        signed = {"principal": principal, "namespace": "publication-executor",
+                  "payload_digest": digest, "file": "challenge.sig",
+                  "signed_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")}
+        _check_signature({**body, "signature": signed}, bundle, trust, config,
+                         "publication-executor", used, dt.datetime.now(dt.timezone.utc), scope)
+
+
+def cmd_repair_publish(args: argparse.Namespace) -> int:
+    """Publish one authorized ref with a Git force-with-lease and signed receipt."""
+    config = load_config()
+    repo = Path(args.repo).expanduser().resolve()
+    key_path = _assert_private_key_custody(Path(args.key), repository=repo)
+    authorization_path = Path(args.authorization).expanduser()
+    if authorization_path.name != "publication-authorization.v1.json":
+        raise PrfDevError("publication authorization must be named publication-authorization.v1.json")
+    authorization = _load_json(authorization_path)
+    _check_schema(authorization, "publication-authorization.v1.json")
+    trust = _load_json(Path(args.trust_policy).expanduser())
+    _check_schema(trust, "trust-policy.v1.json")
+    policy_root = canonical_hash(trust, config)
+    if authorization["trust_policy_root"] != policy_root:
+        raise PrfDevError("publication authorization is not bound to the independently supplied trust policy")
+    if authorization["source_ref"] != authorization["target_ref"]:
+        raise PrfDevError("publication v1 supports a single protected ref update")
+    if "publish-protected-ref" not in authorization["operations"]:
+        raise PrfDevError("publication authorization does not permit publish-protected-ref")
+    ref = authorization["target_ref"]
+    if not ref.startswith("refs/heads/") or _git(repo, "check-ref-format", ref) != "":
+        raise PrfDevError("publication target must be a fully qualified branch ref")
+
+    snapshot = _load_json(Path(args.snapshot).expanduser())
+    _check_schema(snapshot, "workspace-snapshot.v1.json")
+    snapshot_root = snapshot.get("snapshot_root")
+    snapshot_body = {key: value for key, value in snapshot.items() if key != "snapshot_root"}
+    if not snapshot_root or canonical_hash(snapshot_body, config) != snapshot_root:
+        raise PrfDevError("workspace snapshot commitment mismatch")
+    _verify_worktree_manifests(snapshot_body, config)
+    if authorization["snapshot_root"] != snapshot_root:
+        raise PrfDevError("publication authorization does not bind the supplied snapshot")
+    repo_records = [item for item in snapshot.get("repositories", [])
+                    if item.get("repository_id") == authorization["repository_id"]]
+    if len(repo_records) != 1 or not repo_records[0].get("available"):
+        raise PrfDevError("workspace snapshot does not identify exactly one available target repository")
+    target_revision = authorization["target_revision"]
+    if repo_records[0].get("git_commit") != target_revision:
+        raise PrfDevError("publication snapshot does not identify the authorized target revision")
+    current_tree = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{target_revision}^{{tree}}")
+    if repo_records[0].get("git_tree") != current_tree:
+        raise PrfDevError("publication snapshot tree differs from the target revision")
+    if not repo_records[0].get("working_tree_clean"):
+        raise PrfDevError("publication requires a clean target checkout")
+    worktree = repo_records[0].get("working_tree_evidence")
+    if not worktree or _working_tree_evidence(repo, config) != worktree:
+        raise PrfDevError("publication checkout does not match the bound snapshot worktree")
+    if _git(repo, "cat-file", "-e", f"{target_revision}^{{commit}}") != "":
+        raise PrfDevError("authorized publication target is not present in the local repository")
+
+    remote_url = _git(repo, "remote", "get-url", "--push", authorization["remote"])
+    if "\n" in remote_url or "\r" in remote_url:
+        raise PrfDevError("publication v1 requires a single configured push URL")
+    remote_url_sha256 = hashlib.sha256(remote_url.encode()).hexdigest()
+    if remote_url_sha256 != authorization["remote_url_sha256"]:
+        raise PrfDevError("configured remote endpoint differs from the signed publication authorization")
+    receipt_path = Path(args.receipt).expanduser()
+    if receipt_path.name != "publication-receipt.v1.json":
+        raise PrfDevError("publication receipt must be named publication-receipt.v1.json")
+    receipt_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    signature_path = receipt_path.with_name(receipt_path.name + ".sig")
+    if receipt_path.exists() or receipt_path.is_symlink():
+        raise PrfDevError(f"refusing to overwrite publication receipt: {receipt_path}")
+    if signature_path.exists() or signature_path.is_symlink():
+        raise PrfDevError(f"refusing to overwrite publication signature: {signature_path}")
+    if authorization_path.parent.resolve() != receipt_path.parent.resolve():
+        raise PrfDevError("publication authorization and receipt must be stored in the same evidence bundle")
+    now = dt.datetime.now(dt.timezone.utc)
+    scope = {"repository_id": authorization["repository_id"], "source_ref": ref,
+             "target_ref": ref, "operations": authorization["operations"]}
+    used: set[str] = set()
+    _check_signature(authorization, authorization_path.parent, trust, config,
+                     "publication-authorizer", used, now, scope)
+    _validate_publication_executor(repo=repo, principal=args.signer, key=key_path,
+                                   trust=trust, config=config, scope=scope, used=used)
+
+    before = _remote_ref(repo, authorization["remote"], ref)
+    if before != authorization["source_revision"]:
+        raise PrfDevError("remote ref differs from the authorized lease value; no push attempted")
+    argv = ["git", "push", f"--force-with-lease={ref}:{before}", "--atomic",
+            authorization["remote"], f"{target_revision}:{ref}"]
+    result = subprocess.run(argv, cwd=repo, capture_output=True, timeout=300, check=False)
+    after = None
+    try:
+        after = _remote_ref(repo, authorization["remote"], ref)
+    except PrfDevError:
+        pass
+    if result.returncode == 0 and after == target_revision:
+        status = "published"
+    elif after is None:
+        status = "uncertain"
+    else:
+        status = "failed"
+
+    receipt = {"schema": "repair-publication-receipt.v1",
+        "authorization_root": _record_digest(authorization, config),
+        "repository_id": authorization["repository_id"], "remote": authorization["remote"],
+        "remote_url_sha256": remote_url_sha256, "ref": ref,
+        "before_revision": before, "after_revision": after,
+        "lease_expected_revision": authorization["source_revision"],
+        "lease_observed_revision": before, "push_argv": argv,
+        "push_exit_code": result.returncode,
+        "push_stdout_sha256": hashlib.sha256(result.stdout).hexdigest(),
+        "push_stderr_sha256": hashlib.sha256(result.stderr).hexdigest(),
+        "status": status,
+        "published_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")}
+    receipt_digest = canonical_hash(receipt, config)
+    with tempfile.TemporaryDirectory(prefix="prf-dev-publication-sign-") as raw:
+        temp = Path(raw)
+        payload = temp / "payload"
+        payload.write_text(receipt_digest, encoding="utf-8")
+        run(["ssh-keygen", "-Y", "sign", "-f", str(key_path),
+             "-n", "publication-executor", str(payload)], cwd=temp, timeout=60)
+        signature_bytes = payload.with_name("payload.sig").read_bytes()
+    signature_fd = os.open(signature_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(signature_fd, "wb") as stream:
+        stream.write(signature_bytes)
+        stream.flush()
+        os.fsync(stream.fileno())
+    signature = {"principal": args.signer, "namespace": "publication-executor",
+                 "payload_digest": receipt_digest, "file": signature_path.name,
+                 "signed_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")}
+    signed_receipt = {**receipt, "signature": signature}
+    receipt_fd = os.open(receipt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(receipt_fd, "w", encoding="utf-8") as stream:
+        json.dump(signed_receipt, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    print(json.dumps({"schema": "repair-publication-result.v1", "status": status,
+                      "receipt": str(receipt_path), "remote": authorization["remote"],
+                      "ref": ref, "before_revision": before, "after_revision": after},
+                     indent=2, sort_keys=True))
+    return 0 if status == "published" else 2
+
+
+def cmd_repair_verify_publication(args: argparse.Namespace) -> int:
+    config = load_config()
+    bundle = Path(args.bundle).expanduser().resolve()
+    authorization = _load_json(bundle / "publication-authorization.v1.json")
+    receipt = _load_json(bundle / "publication-receipt.v1.json")
+    trust = _load_json(Path(args.trust_policy).expanduser())
+    _check_schema(authorization, "publication-authorization.v1.json")
+    _check_schema(receipt, "publication-receipt.v1.json")
+    _check_schema(trust, "trust-policy.v1.json")
+    policy_root = canonical_hash(trust, config)
+    if authorization["trust_policy_root"] != policy_root:
+        raise PrfDevError("publication authorization is not bound to the independently supplied trust policy")
+    if receipt["authorization_root"] != _record_digest(authorization, config):
+        raise PrfDevError("publication receipt does not bind the exact authorization")
+    for field in ("repository_id", "remote", "remote_url_sha256"):
+        if receipt[field] != authorization[field]:
+            raise PrfDevError(f"publication receipt {field} differs from authorization")
+    if (receipt["ref"] != authorization["target_ref"]
+            or receipt["before_revision"] != authorization["source_revision"]
+            or receipt["after_revision"] != authorization["target_revision"]
+            or receipt["lease_expected_revision"] != authorization["source_revision"]
+            or receipt["lease_observed_revision"] != authorization["source_revision"]
+            or receipt["push_exit_code"] != 0 or receipt["status"] != "published"):
+        raise PrfDevError("publication receipt does not prove the authorized lease update")
+    if "publish-protected-ref" not in authorization["operations"]:
+        raise PrfDevError("publication authorization does not permit publish-protected-ref")
+    scope = {"repository_id": authorization["repository_id"],
+             "source_ref": authorization["source_ref"], "target_ref": authorization["target_ref"],
+             "operations": authorization["operations"]}
+    used: set[str] = set()
+    now = dt.datetime.now(dt.timezone.utc)
+    published_at = dt.datetime.fromisoformat(receipt["published_at"].replace("Z", "+00:00"))
+    _check_signature(authorization, bundle, trust, config, "publication-authorizer", used,
+                     now, scope, action_time=published_at)
+    _check_signature(receipt, bundle, trust, config, "publication-executor", used, now, scope)
+    print(json.dumps({"schema": "repair-publication-verification.v1", "status": "verified",
+                      "repository_id": authorization["repository_id"], "remote": authorization["remote"],
+                      "ref": receipt["ref"], "before_revision": receipt["before_revision"],
+                      "after_revision": receipt["after_revision"], "trust_policy_root": policy_root,
+                      "claim_boundary": "signatures and record linkage verify the authorized lease update; the reported remote state remains executor-attested"},
+                     indent=2, sort_keys=True))
+    return 0
 
 
 def _schema_type_matches(value: object, kind: str) -> bool:
@@ -411,10 +990,13 @@ def _validate_schema_value(value: object, schema: dict, label: str, root_schema:
         ref_schema = _load_json(SCHEMA_DIR / file_name) if file_name else root_schema
         for component in filter(None, fragment.split("/")):
             ref_schema = ref_schema[component.replace("~1", "/").replace("~0", "~")]
-        _validate_schema_value(value, ref_schema, label, ref_schema)
+        _validate_schema_value(value, ref_schema, label, ref_schema if file_name else root_schema)
         return
     expected = schema.get("type")
-    if isinstance(expected, str) and not _schema_type_matches(value, expected):
+    type_matches = (any(_schema_type_matches(value, kind) for kind in expected)
+                    if isinstance(expected, list) else
+                    _schema_type_matches(value, expected) if isinstance(expected, str) else True)
+    if not type_matches:
         raise PrfDevError(f"{label} must be {expected}")
     if "const" in schema and value != schema["const"]:
         raise PrfDevError(f"{label} does not match its required constant")
@@ -462,6 +1044,17 @@ def _check_schema(record: dict, name: str) -> None:
     _validate_schema_value(record, schema, name, schema)
 
 
+def _verify_worktree_manifests(snapshot: dict, config: dict) -> None:
+    for repository in snapshot.get("repositories", []):
+        evidence = repository.get("working_tree_evidence")
+        if evidence is None:
+            continue
+        root = evidence.get("manifest_root")
+        body = {key: value for key, value in evidence.items() if key != "manifest_root"}
+        if not root or canonical_hash(body, config) != root:
+            raise PrfDevError(f"working-tree evidence commitment mismatch: {repository.get('repository_id')}")
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     if not args.offline:
         raise PrfDevError("verification is offline-only in v0; pass --offline")
@@ -476,13 +1069,13 @@ def cmd_verify(args: argparse.Namespace) -> int:
         root = snapshot.pop("snapshot_root", None)
         if not root or canonical_hash(snapshot, config) != root:
             raise PrfDevError("workspace snapshot commitment mismatch")
+        _verify_worktree_manifests(snapshot, config)
         result = {"schema": "snapshot-verification.v1", "status": "verified", "artifact": target.name, "claims": [
             {"claim": "declared-input-identity", "status": "verified"},
             {"claim": "execution-occurred", "status": "unknown"},
             {"claim": "authorization", "status": "unknown"}],
             "claim_boundary": "a valid snapshot root identifies declared input data only"}
-        print(json.dumps(result, indent=2, sort_keys=True))
-        return 0
+        return _emit_verification_result(result, getattr(args, "output", None))
 
     bundle = target
     if not bundle.is_dir():
@@ -504,6 +1097,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     snapshot_root = snapshot.pop("snapshot_root", None)
     if not snapshot_root or canonical_hash(snapshot, config) != snapshot_root:
         raise PrfDevError("snapshot commitment mismatch")
+    _verify_worktree_manifests(snapshot, config)
     authorization = records["authorization.v1.json"]
     execution = records["execution.v1.json"]
     review = records["review.v1.json"]
@@ -520,12 +1114,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
         raise PrfDevError("records do not bind to the same workspace snapshot")
     if authorization.get("repository_id") != execution.get("repository_id"):
         raise PrfDevError("authorization and execution repository identities differ")
-    if authorization.get("target_revision") != execution.get("target_revision") or authorization.get("source_revision") != execution.get("source_revision"):
-        raise PrfDevError("execution source or target revision differs from authorization")
     if review.get("snapshot_root") != snapshot_root:
         raise PrfDevError("review does not bind the exact workspace snapshot")
-    if authorization.get("operations") != execution.get("operations"):
-        raise PrfDevError("execution operations exceed or differ from authorization")
+    _validate_execution_claims(authorization, execution)
     evidence_records = []
     for item in execution.get("evidence", []):
         rel = item.get("path")
@@ -545,21 +1136,22 @@ def cmd_verify(args: argparse.Namespace) -> int:
     used = set()
     scope = {"repository_id": authorization["repository_id"], "source_ref": authorization["source_ref"],
              "target_ref": authorization["target_ref"], "operations": authorization["operations"]}
-    for name, role in [("authorization.v1.json", "repair-authorizer"),
-                       ("execution.v1.json", "repair-executor"),
-                       ("review.v1.json", "independent-reviewer")]:
-        _check_signature(records[name], bundle, trust, config, role, used, now, scope)
-    if authorization.get("authority_claim", False):
-        principals = set()
-        for sig in authorization.get("governance_signatures", []):
-            principal = sig.get("principal")
-            if principal in principals or principal in used:
-                raise PrfDevError("governance approval identities must be distinct")
-            principals.add(principal)
-            _check_signature({"signature": sig}, bundle, trust, config, "governance-member", used, now, scope)
-        threshold = trust.get("governance_threshold")
-        if threshold != 3 or len(principals) < threshold:
-            raise PrfDevError("authority-bearing acceptance requires the independently configured three-member threshold")
+    executed_at = dt.datetime.fromisoformat(execution["executed_at"].replace("Z", "+00:00"))
+    reviewed_at = dt.datetime.fromisoformat(review["reviewed_at"].replace("Z", "+00:00"))
+    if reviewed_at < executed_at or reviewed_at > now:
+        raise PrfDevError("review timestamp must follow execution and not be in the future")
+    execution_signed_at = dt.datetime.fromisoformat(
+        execution["signature"]["signed_at"].replace("Z", "+00:00"))
+    review_signed_at = dt.datetime.fromisoformat(
+        review["signature"]["signed_at"].replace("Z", "+00:00"))
+    if execution_signed_at < executed_at or review_signed_at < reviewed_at or review_signed_at < execution_signed_at:
+        raise PrfDevError("execution and review signatures must follow their recorded actions in order")
+    _verify_authorization_signatures(authorization, bundle, trust, config, scope, now,
+                                     used, action_time=executed_at)
+    _check_signature(records["execution.v1.json"], bundle, trust, config,
+                     "repair-executor", used, now, scope)
+    _check_signature(records["review.v1.json"], bundle, trust, config,
+                     "independent-reviewer", used, now, scope)
     if records["assessment.v1.json"].get("snapshot_root") != snapshot_root:
         raise PrfDevError("assessment does not refer to this workspace snapshot")
     claims = [
@@ -574,8 +1166,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     result = {"schema": "repair-verification.v1", "status": "verified-with-limitations", "artifact": str(bundle), "claims": claims,
               "trust_policy_root": policy_digest,
               "claim_boundary": "signatures authenticate credentials and scoped records, not process identity or historical truth"}
-    print(json.dumps(result, indent=2, sort_keys=True))
-    return 0
+    return _emit_verification_result(result, getattr(args, "output", None), evidence_dir=bundle)
 
 
 def _emit_integration_report(value: dict, output: str | None = None, repo_path: str | None = None) -> int:
@@ -596,7 +1187,8 @@ def cmd_integration_preflight(args: argparse.Namespace) -> int:
     repo = JJRepository(args.repo)
     staging_refs = tuple(args.staging_refs) if args.staging_refs else ("agent-c-staging", "symphony-staging")
     result = integration_preflight(repo, args.source_ref, args.target_ref, args.admission_record,
-                                   staging_refs=staging_refs)
+                                   staging_refs=staging_refs, main_ref=args.main_ref,
+                                   allow_main_recovery=args.main_recovery)
     return _emit_integration_report(result, args.output, args.repo)
 
 
@@ -618,10 +1210,23 @@ def cmd_integration_promote(args: argparse.Namespace) -> int:
     target_ref = report.get("target", {}).get("ref")
     if not source_ref or not target_ref:
         raise PrfDevError("preflight report does not name source and target refs")
+    if (report.get("schema") != "prf-dev.integration-preflight.v2"
+            or report.get("status") != "ready" or target_ref != "integration"):
+        raise PrfDevError("promoter authorization requires a ready integration-target preflight")
+    repo = JJRepository(args.repo)
+    authorization = verify_agent_response(repo, repository_id=args.repository_id,
+        workspace_id="agent-c-staging", role="integration-promoter",
+        trust_path=Path(args.agent_trust_policy), state_file=Path(args.agent_auth_state),
+        response_file=Path(args.agent_auth_response), ref=source_ref, target_ref=target_ref)
+    if (authorization["commit"] != report.get("source", {}).get("commit")
+            or authorization["tree"] != report.get("source", {}).get("tree")):
+        raise PrfDevError("promoter authentication is not bound to the preflight candidate")
     staging_refs = tuple(args.staging_refs) if args.staging_refs else ("agent-c-staging", "symphony-staging")
-    result = integration_promote(JJRepository(args.repo), source_ref, target_ref, args.admission_record,
+    result = integration_promote(repo, source_ref, target_ref, args.admission_record,
                                  args.preflight_report, args.preflight_sha256, args.record,
-                                 staging_refs=staging_refs)
+                                 staging_refs=staging_refs, main_ref=report.get("main", {}).get("ref", "main@origin"),
+                                 allow_main_recovery=report.get("main_recovery", False),
+                                 promotion_authorization=authorization)
     return _emit_integration_report(result, args.output, args.repo)
 
 
@@ -630,10 +1235,21 @@ def cmd_integration_verify(args: argparse.Namespace) -> int:
     return _emit_integration_report(result, args.output, args.repo)
 
 
+def cmd_integration_sync_main(args: argparse.Namespace) -> int:
+    result = integration_sync_main(JJRepository(args.repo), args.integration_ref, args.main_ref)
+    return _emit_integration_report(result, args.output, args.repo)
+
+
 def cmd_integration_trigger(args: argparse.Namespace) -> int:
-    result = integration_trigger(JJRepository(args.repo), args.source_ref, args.target_ref,
+    repo = JJRepository(args.repo)
+    def authorize_promoter() -> dict:
+        return verify_agent_response(repo, repository_id=args.repository_id,
+            workspace_id="agent-c-staging", role="integration-promoter",
+            trust_path=Path(args.agent_trust_policy), state_file=Path(args.agent_auth_state),
+            response_file=Path(args.agent_auth_response), ref=args.source_ref, target_ref=args.target_ref)
+    result = integration_trigger(repo, args.source_ref, args.target_ref,
                                  args.review_decision, args.staging_receipt, args.issue,
-                                 args.reviewer, args.records_dir)
+                                 args.reviewer, args.records_dir, authorize_promoter=authorize_promoter)
     serialized = json.dumps(result, indent=2, sort_keys=True)
     print(serialized)
     return 0 if result.get("status") in {"promoted", "already-promoted"} else 2
@@ -686,6 +1302,29 @@ def cmd_routine_verify(args: argparse.Namespace) -> int:
     return 0 if value["status"] == "verified" else 1
 
 
+def cmd_agent_challenge(args: argparse.Namespace) -> int:
+    _check_schema(_load_json(Path(args.trust_policy)), "interactive-agent-policy.v1.json")
+    value = issue_agent_challenge(JJRepository(args.repo), repository_id=args.repository_id,
+        workspace_id=args.workspace_id, trust_path=Path(args.trust_policy),
+        challenge_file=Path(args.challenge_file), state_file=Path(args.state_file),
+        ref=args.ref, ttl_seconds=args.ttl_seconds, role=args.role, target_ref=args.target_ref)
+    print(json.dumps(value, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_agent_verify(args: argparse.Namespace) -> int:
+    _check_schema(_load_json(Path(args.trust_policy)), "interactive-agent-policy.v1.json")
+    auth_schema = _load_json(SCHEMA_DIR / "interactive-agent-auth-records.v1.json")
+    _validate_schema_value(_load_json(Path(args.state_file)), auth_schema["$defs"]["state"],
+                           "interactive agent challenge state", auth_schema)
+    value = verify_agent_response(JJRepository(args.repo), repository_id=args.repository_id,
+        workspace_id=args.workspace_id, trust_path=Path(args.trust_policy),
+        state_file=Path(args.state_file), response_file=Path(args.response_file), ref=args.ref,
+        role=args.role, target_ref=args.target_ref)
+    print(json.dumps(value, indent=2, sort_keys=True))
+    return 0 if value["status"] == "authenticated" else 1
+
+
 def _check_routine_record(path: Path, kind: str) -> None:
     schema = _load_json(SCHEMA_DIR / "routine-records.v1.json")
     _validate_schema_value(_load_json(path), schema["$defs"][kind], f"routine {kind}", schema)
@@ -714,13 +1353,47 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("artifact")
     verify.add_argument("--offline", action="store_true", required=True)
     verify.add_argument("--trust-policy")
+    verify.add_argument("--output", help="write the versioned verification report to a new file")
     verify.set_defaults(func=cmd_verify)
+    repair = sub.add_parser("repair", help="sign and verify protected-history repair evidence")
+    repair_sub = repair.add_subparsers(dest="repair_command", required=True)
+    repair_sign = repair_sub.add_parser("sign", help="sign a repair record or add one governance approval")
+    repair_sign.add_argument("--kind", required=True,
+        choices=["authorization", "execution", "review", "governance-approval",
+                 "publication-authorization"])
+    repair_sign.add_argument("--record", required=True, help="unsigned JSON record")
+    repair_sign.add_argument("--signer", required=True, help="principal name from external trust policy")
+    repair_sign.add_argument("--key", required=True, help="OpenSSH Ed25519 private key path")
+    repair_sign.add_argument("--output", required=True, help="new signed record path")
+    repair_sign.set_defaults(func=cmd_repair_sign)
+    repair_preflight = repair_sub.add_parser("preflight", help="verify prior authorization and exact current source state")
+    repair_preflight.add_argument("--repo", required=True, help="local source checkout")
+    repair_preflight.add_argument("--authorization", required=True, help="signed repair-authorization.v1 record")
+    repair_preflight.add_argument("--snapshot", required=True, help="verified workspace-snapshot.v1 record")
+    repair_preflight.add_argument("--trust-policy", required=True, help="independently supplied trust policy")
+    repair_preflight.set_defaults(func=cmd_repair_preflight)
+    repair_publish = repair_sub.add_parser("publish", help="publish one protected ref under a signed lease authorization")
+    repair_publish.add_argument("--repo", required=True)
+    repair_publish.add_argument("--authorization", required=True)
+    repair_publish.add_argument("--snapshot", required=True)
+    repair_publish.add_argument("--trust-policy", required=True)
+    repair_publish.add_argument("--signer", required=True, help="trusted publication executor principal")
+    repair_publish.add_argument("--key", required=True, help="OpenSSH Ed25519 executor key")
+    repair_publish.add_argument("--receipt", required=True, help="publication-receipt.v1.json output in the authorization bundle")
+    repair_publish.set_defaults(func=cmd_repair_publish)
+    repair_publish_verify = repair_sub.add_parser("verify-publication", help="verify signed publication authorization and receipt")
+    repair_publish_verify.add_argument("--bundle", required=True)
+    repair_publish_verify.add_argument("--trust-policy", required=True)
+    repair_publish_verify.set_defaults(func=cmd_repair_verify_publication)
     integration = sub.add_parser("integration", help="qualify and promote reviewed staging candidates into integration")
     integration_sub = integration.add_subparsers(dest="integration_command", required=True)
     preflight = integration_sub.add_parser("preflight", help="read-only staging-to-integration qualification")
     preflight.add_argument("--repo", required=True, help="PRF JJ workspace path")
     preflight.add_argument("--source-ref", default="agent-c-staging")
     preflight.add_argument("--target-ref", default="integration")
+    preflight.add_argument("--main-ref", default="main@origin", help="remote-tracking published main bookmark to fetch and require as an integration ancestor")
+    preflight.add_argument("--main-recovery", action="store_true",
+                           help="exceptional divergence repair: require both main and integration target as candidate ancestors")
     preflight.add_argument("--staging-refs", nargs="+",
                            help="staging streams covered by the workspace-lineage audit (default: agent-c-staging symphony-staging)")
     preflight.add_argument("--admission-record", required=True, help="review/staging/validation evidence JSON")
@@ -742,6 +1415,10 @@ def build_parser() -> argparse.ArgumentParser:
     promote_cmd.add_argument("--staging-refs", nargs="+",
                              help="staging streams covered by fresh lineage preflight (default: agent-c-staging symphony-staging)")
     promote_cmd.add_argument("--record", required=True, help="new durable promotion record path outside the repository")
+    promote_cmd.add_argument("--repository-id", required=True)
+    promote_cmd.add_argument("--agent-trust-policy", required=True)
+    promote_cmd.add_argument("--agent-auth-state", required=True)
+    promote_cmd.add_argument("--agent-auth-response", required=True)
     promote_cmd.add_argument("--output")
     promote_cmd.set_defaults(func=cmd_integration_promote)
     verify_cmd = integration_sub.add_parser("verify", help="verify a recorded integration promotion")
@@ -749,6 +1426,12 @@ def build_parser() -> argparse.ArgumentParser:
     verify_cmd.add_argument("--record", required=True)
     verify_cmd.add_argument("--output")
     verify_cmd.set_defaults(func=cmd_integration_verify)
+    sync_cmd = integration_sub.add_parser("sync-main", help="fast-forward integration to already-published main when safe")
+    sync_cmd.add_argument("--repo", required=True)
+    sync_cmd.add_argument("--integration-ref", default="integration")
+    sync_cmd.add_argument("--main-ref", default="main@origin")
+    sync_cmd.add_argument("--output")
+    sync_cmd.set_defaults(func=cmd_integration_sync_main)
     trigger_cmd = integration_sub.add_parser(
         "trigger",
         help="one-shot promotion; may move the integration bookmark when all checks pass",
@@ -765,8 +1448,12 @@ def build_parser() -> argparse.ArgumentParser:
     trigger_cmd.add_argument("--issue", required=True)
     trigger_cmd.add_argument("--reviewer", required=True)
     trigger_cmd.add_argument("--records-dir", required=True, help="auditable records directory outside the checkout")
+    trigger_cmd.add_argument("--repository-id", required=True)
+    trigger_cmd.add_argument("--agent-trust-policy", required=True, help="independently managed age-recipient policy")
+    trigger_cmd.add_argument("--agent-auth-state", required=True, help="controller-only one-use challenge state")
+    trigger_cmd.add_argument("--agent-auth-response", required=True, help="decrypted challenge response from agent-c-staging")
     trigger_cmd.set_defaults(func=cmd_integration_trigger)
-    routine = sub.add_parser("routine", help="signed routine submission, review, staging and verification")
+    routine = sub.add_parser("routine", help="signed workflow attestations and interactive agent authentication")
     rs = routine.add_subparsers(dest="routine_command", required=True)
     submit = rs.add_parser("submit")
     for name in ("repo", "repository-id", "issue", "base-ref", "candidate-ref", "signer", "key", "evidence", "trust-policy", "output"):
@@ -785,6 +1472,21 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("repo", "repository-id", "issue", "candidate-ref", "staging-ref", "submission", "review", "staging-receipt", "trust-policy"):
         verify_cmd.add_argument("--" + name, required=True)
     verify_cmd.set_defaults(func=cmd_routine_verify)
+    auth_cmd = rs.add_parser("agent-challenge", help="encrypt a fresh scoped challenge to a registered age identity")
+    for name in ("repo", "repository-id", "workspace-id", "trust-policy", "challenge-file", "state-file"):
+        auth_cmd.add_argument("--" + name, required=True)
+    auth_cmd.add_argument("--ref", default="@")
+    auth_cmd.add_argument("--target-ref", help="promotion target bookmark to bind for integration-promoter challenges")
+    auth_cmd.add_argument("--ttl-seconds", type=int, default=90)
+    auth_cmd.add_argument("--role", choices=["interactive-agent", "integration-promoter"], default="interactive-agent")
+    auth_cmd.set_defaults(func=cmd_agent_challenge)
+    auth_verify_cmd = rs.add_parser("agent-verify", help="verify and consume a decrypted agent challenge response")
+    for name in ("repo", "repository-id", "workspace-id", "trust-policy", "state-file", "response-file"):
+        auth_verify_cmd.add_argument("--" + name, required=True)
+    auth_verify_cmd.add_argument("--ref", default="@")
+    auth_verify_cmd.add_argument("--target-ref")
+    auth_verify_cmd.add_argument("--role", choices=["interactive-agent", "integration-promoter"], default="interactive-agent")
+    auth_verify_cmd.set_defaults(func=cmd_agent_verify)
     return parser
 
 
@@ -792,7 +1494,7 @@ def main() -> int:
     try:
         args = build_parser().parse_args()
         return args.func(args)
-    except (PrfDevError, IntegrationError, RoutineError) as exc:
+    except (PrfDevError, IntegrationError, RoutineError, AgentAuthError) as exc:
         print(f"prf-dev: {exc}", file=sys.stderr)
         return 2
 

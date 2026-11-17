@@ -8,6 +8,7 @@
     "schema",
     "snapshot_root",
     "execution_root",
+    "reviewed_at",
     "verdict",
     "findings",
     "limitations",
@@ -20,6 +21,10 @@
     "execution_root": {
       "type": "string",
       "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "reviewed_at": {
+      "type": "string",
+      "format": "date-time"
     },
     "verdict": {
       "enum": [

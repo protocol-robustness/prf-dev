@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
-from typing import Any
+from typing import Any, Callable
 
 
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
@@ -55,6 +55,24 @@ class JJRepository:
         if not _HEX40.fullmatch(value):
             raise IntegrationError(f"ref is missing, conflicted, or ambiguous: {ref}")
         return value
+
+    def refresh_remote_bookmark(self, ref: str) -> None:
+        """Fetch the exact remote bookmark used as the published-main baseline."""
+        if "@" not in ref:
+            raise IntegrationError(f"published main ref must be a remote-tracking bookmark: {ref}")
+        bookmark, remote = ref.rsplit("@", 1)
+        if not bookmark or not remote:
+            raise IntegrationError(f"malformed remote-tracking bookmark: {ref}")
+        argv = ["jj", "--config", "git.abandon-unreachable-commits=false", "--ignore-working-copy",
+                "-R", str(self.root), "git", "fetch", "--remote", remote, "--branch", bookmark]
+        try:
+            result = subprocess.run(argv, cwd=self.root, text=True, capture_output=True,
+                                    timeout=60, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise IntegrationError(f"could not refresh published main bookmark {ref}: {exc}") from exc
+        if result.returncode:
+            detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+            raise IntegrationError(f"could not refresh published main bookmark {ref}: {detail}")
 
     def git_root(self) -> Path:
         pointer = self.root / ".jj" / "repo"
@@ -160,7 +178,8 @@ class JJRepository:
 
 
 def _admission_blockers(document: Any, source: str, target: str, tree: str, target_tree: str,
-                        commits: list[str], base_dir: Path) -> tuple[list[str], dict[str, Any]]:
+                        commits: list[str], base_dir: Path, *,
+                        history_only_recovery: bool = False) -> tuple[list[str], dict[str, Any]]:
     blockers: list[str] = []
     summary: dict[str, Any] = {"schema": None, "issues": [], "evidence": [], "tests": [], "reviewer": None}
     if not isinstance(document, dict):
@@ -211,6 +230,41 @@ def _admission_blockers(document: Any, source: str, target: str, tree: str, targ
     def check_file_ref(item: Any, label: str) -> None:
         evidence_path(item, label)
 
+    def check_recovery_review(actual: Any, expected: dict[str, Any]) -> bool:
+        if (not history_only_recovery or not isinstance(actual, dict)
+                or actual.get("schema") != "prf-main-integration-recovery-independent-review.v1"
+                or actual.get("status") != "approved"
+                or actual.get("source_commit") != expected["target_commit"]
+                or actual.get("target_commit") != expected["source_commit"]
+                or actual.get("source_tree") != expected["target_tree"]
+                or actual.get("target_tree") != expected["source_tree"]
+                or actual.get("source_tree") != actual.get("target_tree")
+                or actual.get("reviewed_commits") != expected["reviewed_commits"]
+                or actual.get("reviewed_commit_count") != len(expected["reviewed_commits"])
+                or actual.get("reviewer") != expected["reviewer"]
+                or actual.get("protected_refs_moved") is not False
+                or "history-only" not in str(actual.get("decision", "")).lower()):
+            return False
+        evidence = actual.get("evidence")
+        if not isinstance(evidence, dict):
+            return False
+        for name, path_key, digest_key in (
+                ("packet", "packet", "packet_sha256"),
+                ("prior_review", "prior_review", "prior_review_sha256"),
+                ("qualification_receipt", "qualification_receipt", "qualification_receipt_sha256")):
+            item = evidence.get(name)
+            if not isinstance(item, str) or not isinstance(evidence.get(digest_key), str):
+                return False
+            path = Path(item).expanduser()
+            if not path.is_absolute():
+                path = base_dir / path
+            try:
+                if path.is_symlink() or not path.is_file() or _sha(path.read_bytes()) != evidence[digest_key]:
+                    return False
+            except OSError:
+                return False
+        return True
+
     def check_aggregate_ref(item: Any, label: str, expected: dict[str, Any]) -> None:
         path = evidence_path(item, label)
         if path is None:
@@ -221,7 +275,8 @@ def _admission_blockers(document: Any, source: str, target: str, tree: str, targ
             blockers.append(f"{label} aggregate evidence is not valid JSON")
             return
         if label != "staging":
-            if not isinstance(actual, dict) or actual != expected:
+            if (not isinstance(actual, dict) or (actual != expected
+                    and not (label == "review" and check_recovery_review(actual, expected)))):
                 blockers.append(f"{label} aggregate evidence does not bind the exact source, target, trees, and commit range")
             return
         if not isinstance(actual, dict):
@@ -343,7 +398,8 @@ def _admission_blockers(document: Any, source: str, target: str, tree: str, targ
 
 
 def preflight(repo: JJRepository, source_ref: str, target_ref: str, admission_path: str | Path,
-              staging_refs: tuple[str, ...] = ("agent-c-staging",)) -> dict[str, Any]:
+              staging_refs: tuple[str, ...] = ("agent-c-staging",),
+              main_ref: str = "main@origin", allow_main_recovery: bool = False) -> dict[str, Any]:
     blockers: list[str] = []
     admission_file = Path(admission_path).expanduser().resolve()
     workspace_audit: dict[str, Any] | None = None
@@ -354,11 +410,20 @@ def preflight(repo: JJRepository, source_ref: str, target_ref: str, admission_pa
         admission_bytes, admission = b"", None
         blockers.append(f"cannot read valid admission evidence: {type(exc).__name__}")
     try:
+        repo.refresh_remote_bookmark(main_ref)
         source, target = repo.resolve(source_ref), repo.resolve(target_ref)
+        main = repo.resolve(main_ref)
         source_tree, target_tree = repo.tree(source), repo.tree(target)
         commits = repo.between(target, source)
         if repo.conflict(target):
             blockers.append(f"integration target contains conflicts: {target}")
+        main_is_in_target = repo.is_ancestor(main, target)
+        recovery_ready = False
+        if not main_is_in_target:
+            recovery_ready = (allow_main_recovery and repo.is_ancestor(target, source)
+                              and repo.is_ancestor(main, source))
+            if not recovery_ready:
+                blockers.append(f"published main ({main_ref}) is not an ancestor of integration target ({target_ref}); synchronize or use documented divergence recovery with an explicit recovery preflight")
         if source == target:
             blockers.append("source and target are identical; no promotion is allowed")
         elif not repo.is_ancestor(target, source):
@@ -373,7 +438,8 @@ def preflight(repo: JJRepository, source_ref: str, target_ref: str, admission_pa
         # audit must still compare agent workspaces to the protected bookmarks.
         workspace_audit = audit_workspaces(repo, staging_refs=staging_refs)
         admission_reasons, summary = _admission_blockers(admission, source, target, source_tree, target_tree,
-                                                         commits, admission_file.parent)
+                                                         commits, admission_file.parent,
+                                                         history_only_recovery=(recovery_ready and source_tree == target_tree))
         blockers.extend(admission_reasons)
         report: dict[str, Any] = {
             "schema": "prf-dev.integration-preflight.v2",
@@ -381,6 +447,8 @@ def preflight(repo: JJRepository, source_ref: str, target_ref: str, admission_pa
             "repository": str(repo.root),
             "source": {"ref": source_ref, "commit": source, "tree": source_tree},
             "target": {"ref": target_ref, "commit": target, "tree": target_tree},
+            "main": {"ref": main_ref, "commit": main, "tree": repo.tree(main)},
+            "main_recovery": recovery_ready,
             "staging_refs": workspace_audit.get("staging_refs", []),
             "included_changes": changes,
             "workspace_audit": workspace_audit,
@@ -505,7 +573,11 @@ def _write_json_exclusive(path: Path, value: dict[str, Any]) -> None:
 
 def promote(repo: JJRepository, source_ref: str, target_ref: str, admission_path: str | Path,
             preflight_path: str | Path, expected_preflight_sha256: str, record_path: str | Path,
-            staging_refs: tuple[str, ...] = ("agent-c-staging",)) -> dict[str, Any]:
+            staging_refs: tuple[str, ...] = ("agent-c-staging",),
+            main_ref: str | None = None, allow_main_recovery: bool = False,
+            promotion_authorization: dict[str, Any] | None = None) -> dict[str, Any]:
+    if promotion_authorization is not None and target_ref != "integration":
+        raise IntegrationError("authenticated interactive promotion may target only integration")
     if not _HEX64.fullmatch(expected_preflight_sha256):
         raise IntegrationError("a full preflight SHA-256 is required")
     preflight_file = Path(preflight_path).expanduser().resolve()
@@ -528,7 +600,9 @@ def promote(repo: JJRepository, source_ref: str, target_ref: str, admission_path
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise IntegrationError("another integration promotion holds the repository lock") from exc
-        fresh = preflight(repo, source_ref, target_ref, admission_path, staging_refs=staging_refs)
+        fresh = preflight(repo, source_ref, target_ref, admission_path, staging_refs=staging_refs,
+                          main_ref=main_ref or saved.get("main", {}).get("ref", "main@origin"),
+                          allow_main_recovery=allow_main_recovery or saved.get("main_recovery", False))
         if fresh["status"] != "ready" or fresh["report_sha256"] != expected_preflight_sha256:
             raise IntegrationError("bookmarks or evidence changed since preflight; requalification required")
         record_file = Path(record_path).expanduser().resolve()
@@ -545,6 +619,17 @@ def promote(repo: JJRepository, source_ref: str, target_ref: str, admission_path
                   "source": fresh["source"], "target_before": fresh["target"],
                   "included_changes": fresh["included_changes"], "admission_record": fresh["admission_record"],
                   "issues": fresh["admission_record"].get("issues", []), "tests": fresh["admission_record"].get("tests", [])}
+        if promotion_authorization is not None:
+            if (promotion_authorization.get("status") != "authenticated"
+                    or promotion_authorization.get("principal") != "agent-c-staging"
+                    or promotion_authorization.get("role") != "integration-promoter"
+                    or promotion_authorization.get("repository_id") != "protocol-robustness-framework"
+                    or promotion_authorization.get("commit") != fresh["source"]["commit"]
+                    or promotion_authorization.get("tree") != fresh["source"]["tree"]
+                    or promotion_authorization.get("target_ref") != target_ref
+                    or promotion_authorization.get("target_commit") != fresh["target"]["commit"]):
+                raise IntegrationError("promotion authorization does not bind this exact candidate")
+            record["promotion_authorization"] = promotion_authorization
         _write_json_exclusive(record_file, record)
         try:
             if (repo.resolve(source_ref) != fresh["source"]["commit"]
@@ -566,6 +651,40 @@ def promote(repo: JJRepository, source_ref: str, target_ref: str, admission_path
             record.update({"status": "promotion-failed", "failure": f"{type(exc).__name__}: {exc}"})
             _replace_json(record_file, record)
             raise
+
+
+def sync_main(repo: JJRepository, integration_ref: str = "integration",
+              main_ref: str = "main@origin") -> dict[str, Any]:
+    """Synchronize already-published main into integration by fast-forward only."""
+    lock_path = _repo_lock(repo)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise IntegrationError("another integration promotion or synchronization holds the repository lock") from exc
+        repo.refresh_remote_bookmark(main_ref)
+        integration = repo.resolve(integration_ref)
+        main = repo.resolve(main_ref)
+        if repo.is_ancestor(main, integration):
+            return {"schema": "prf-dev.integration-main-sync.v1", "status": "already-synchronized",
+                    "integration": {"ref": integration_ref, "commit": integration, "tree": repo.tree(integration)},
+                    "main": {"ref": main_ref, "commit": main, "tree": repo.tree(main)}}
+        if not repo.is_ancestor(integration, main):
+            raise IntegrationError("main and integration diverged; fast-forward sync is unsafe; use documented divergence recovery")
+        if repo.conflict(main):
+            raise IntegrationError("published main target contains conflicts")
+        repo.move_bookmark(integration_ref, integration, main)
+        current = repo.resolve(integration_ref)
+        if current != main:
+            raise IntegrationError("integration did not reach the accepted main commit")
+        operation_id = repo.operation_id()
+        if not repo.op_exists(operation_id):
+            raise IntegrationError("JJ synchronization operation receipt is not present in operation history")
+        return {"schema": "prf-dev.integration-main-sync.v1", "status": "synchronized",
+                "integration": {"ref": integration_ref, "commit": current, "tree": repo.tree(current)},
+                "main": {"ref": main_ref, "commit": main, "tree": repo.tree(main)},
+                "method": "conditional-fast-forward", "jj_operation_id": operation_id}
 
 
 def verify(repo: JJRepository, record_path: str | Path) -> dict[str, Any]:
@@ -593,14 +712,35 @@ def verify(repo: JJRepository, record_path: str | Path) -> dict[str, Any]:
         raise IntegrationError("promotion record does not match the resulting commit lineage")
     if not repo.op_exists(record.get("jj_operation_id", "")):
         raise IntegrationError("recorded JJ operation is absent from operation history")
-    return {"schema": "prf-dev.integration-verification.v1", "status": "verified",
+    result_record = {"schema": "prf-dev.integration-verification.v1", "status": "verified",
             "result": result, "current_integration_commit": current, "jj_operation_id": record["jj_operation_id"],
             "included_commits": [item["commit"] for item in included]}
+    authorization = record.get("promotion_authorization")
+    if authorization is not None:
+        if (not isinstance(authorization, dict)
+                or authorization.get("principal") != "agent-c-staging"
+                or authorization.get("role") != "integration-promoter"
+                or authorization.get("status") != "authenticated"
+                or authorization.get("repository_id") != "protocol-robustness-framework"
+                or authorization.get("commit") != record.get("source", {}).get("commit")
+                or authorization.get("tree") != record.get("source", {}).get("tree")
+                or authorization.get("target_ref") != "integration"
+                or authorization.get("target_commit") != record.get("target_before", {}).get("commit")
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(authorization.get("trust_policy_root", "")))
+                or not isinstance(authorization.get("challenge_id"), str)
+                or not authorization.get("consumed_at")):
+            raise IntegrationError("promotion record has invalid promoter authentication evidence")
+        result_record["promotion_authorization"] = authorization
+    return result_record
 
 
 def trigger(repo: JJRepository, source_ref: str, target_ref: str, review_path: str | Path,
-            staging_path: str | Path, issue: str, reviewer: str, records_dir: str | Path) -> dict[str, Any]:
+            staging_path: str | Path, issue: str, reviewer: str, records_dir: str | Path,
+            authorize_promoter: Callable[[], dict[str, Any]] | None = None) -> dict[str, Any]:
     """Auto-promote only a newly admitted, exactly reviewed fast-forward candidate."""
+    if target_ref != "integration":
+        return {"schema": "prf-dev.integration-trigger.v1", "status": "blocked",
+                "blockers": ["interactive integration promotion may target only the integration bookmark"]}
     records = Path(records_dir).expanduser().resolve()
     try:
         records.relative_to(repo.root)
@@ -612,6 +752,10 @@ def trigger(repo: JJRepository, source_ref: str, target_ref: str, review_path: s
     records.mkdir(parents=True, exist_ok=True)
     source = repo.resolve(source_ref)
     target = repo.resolve(target_ref)
+    try:
+        main = repo.resolve("main@origin")
+    except IntegrationError as exc:
+        main = None
     source_tree = repo.tree(source)
     target_tree = repo.tree(target)
     admission_path = records / f"admission-{source[:12]}.json"
@@ -623,6 +767,11 @@ def trigger(repo: JJRepository, source_ref: str, target_ref: str, review_path: s
                 "source": {"ref": source_ref, "commit": source, "tree": source_tree},
                 "target": {"ref": target_ref, "commit": target, "tree": target_tree},
                 "blockers": list(reasons)}
+
+    if main is None:
+        return blocked("published main@origin is unavailable; fetch and resolve it before integration admission")
+    if not repo.is_ancestor(main, target):
+        return blocked("published main@origin is not an ancestor of integration; synchronize or use documented divergence recovery")
 
     if source == target and promotion_path.is_file():
         try:
@@ -760,9 +909,28 @@ def trigger(repo: JJRepository, source_ref: str, target_ref: str, review_path: s
         return {"schema": "prf-dev.integration-trigger.v1", "status": "blocked",
                 "admission_record": str(admission_path), "preflight_report": str(preflight_path),
                 "blockers": report.get("blockers", [])}
+    promotion_authorization = None
+    if authorize_promoter is not None:
+        try:
+            promotion_authorization = authorize_promoter()
+        except Exception as exc:
+            return {"schema": "prf-dev.integration-trigger.v1", "status": "blocked",
+                    "admission_record": str(admission_path), "preflight_report": str(preflight_path),
+                    "blockers": [f"promoter authentication failed: {type(exc).__name__}: {exc}"]}
+        if (promotion_authorization.get("principal") != "agent-c-staging"
+                or promotion_authorization.get("role") != "integration-promoter"
+                or promotion_authorization.get("repository_id") != "protocol-robustness-framework"
+                or promotion_authorization.get("commit") != source
+                or promotion_authorization.get("tree") != source_tree
+                or promotion_authorization.get("target_ref") != target_ref
+                or promotion_authorization.get("target_commit") != report.get("target", {}).get("commit")):
+            return {"schema": "prf-dev.integration-trigger.v1", "status": "blocked",
+                    "admission_record": str(admission_path), "preflight_report": str(preflight_path),
+                    "blockers": ["authenticated promoter or candidate identity does not match this integration request"]}
     try:
         promoted = promote(repo, source_ref, target_ref, admission_path, preflight_path,
-                           report["report_sha256"], promotion_path, staging_refs=staging_refs)
+                           report["report_sha256"], promotion_path, staging_refs=staging_refs,
+                           promotion_authorization=promotion_authorization)
         verified = verify(repo, promotion_path)
     except IntegrationError as exc:
         return {"schema": "prf-dev.integration-trigger.v1", "status": "blocked",

@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://protocol-robustness.github.io/prf-dev/schemas/interactive-agent-auth-records.v1",
+  "title": "Interactive agent challenge state and response v1",
+  "$defs": {
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "challenge_id", "workspace_id", "role", "repository_id", "source_ref", "target_ref", "target_commit", "commit", "tree", "nonce", "issued_at", "expires_at", "trust_policy_root"],
+      "properties": {
+        "schema": {"const": "prf-dev.interactive-agent-challenge.v1"},
+        "challenge_id": {"type": "string", "format": "uuid"},
+        "workspace_id": {"type": "string", "pattern": "^[A-Za-z0-9_.@-]+$"},
+        "role": {"enum": ["interactive-agent", "integration-promoter"]},
+        "repository_id": {"type": "string", "minLength": 1},
+        "source_ref": {"type": "string", "minLength": 1},
+        "target_ref": {"type": ["string", "null"]},
+        "target_commit": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"},
+        "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "tree": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "nonce": {"type": "string", "minLength": 32},
+        "issued_at": {"type": "string", "format": "date-time"},
+        "expires_at": {"type": "string", "format": "date-time"},
+        "trust_policy_root": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+      }
+    },
+    "state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "status", "policy_root", "payload"],
+      "properties": {
+        "schema": {"const": "prf-dev.interactive-agent-challenge-state.v1"},
+        "status": {"enum": ["pending", "consumed"]},
+        "policy_root": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "payload": {"$ref": "#/$defs/payload"},
+        "consumed_at": {"type": "string", "format": "date-time"}
+      }
+    }
+  }
+}
