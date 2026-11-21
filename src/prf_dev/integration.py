@@ -450,6 +450,10 @@ def preflight(repo: JJRepository, source_ref: str, target_ref: str, admission_pa
             "main": {"ref": main_ref, "commit": main, "tree": repo.tree(main)},
             "main_recovery": recovery_ready,
             "staging_refs": workspace_audit.get("staging_refs", []),
+            # Immutable point-in-time checkpoint for the staging streams. The
+            # preflight digest binds these tips; promote recomputes preflight
+            # under the promotion lock and rejects any changed stream tip.
+            "staging_stream_snapshot": workspace_audit.get("staging_refs", []),
             "included_changes": changes,
             "workspace_audit": workspace_audit,
             "admission_record": {"path": str(admission_file), "sha256": _sha(admission_bytes), **summary},
@@ -459,6 +463,7 @@ def preflight(repo: JJRepository, source_ref: str, target_ref: str, admission_pa
         report = {"schema": "prf-dev.integration-preflight.v2", "status": "blocked",
                   "repository": str(repo.root), "source_ref": source_ref, "target_ref": target_ref,
                   "staging_refs": [],
+                  "staging_stream_snapshot": [],
                   "admission_record": {"path": str(admission_file), "sha256": _sha(admission_bytes)},
                   "included_changes": [], "workspace_audit": workspace_audit,
                   "blockers": blockers + [str(exc)]}

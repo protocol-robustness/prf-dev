@@ -151,6 +151,7 @@ class IntegrationPromotionTests(unittest.TestCase):
         self.assertEqual(SOURCE, plan["source"]["commit"])
         self.assertEqual(TREE, plan["source"]["tree"])
         self.assertEqual(self.repo.main_commit, plan["main"]["commit"])
+        self.assertEqual(plan["staging_refs"], plan["staging_stream_snapshot"])
         self.assertEqual("clear", plan["workspace_audit"]["status"])
         self.assertEqual(self.repo.included, [item["commit"] for item in plan["included_changes"]])
         self.assertEqual(["main@origin"], self.repo.fetches)
@@ -320,6 +321,22 @@ class IntegrationPromotionTests(unittest.TestCase):
             integration.promote(self.repo, "agent-c-staging", "integration", self.admission,
                                 self.report, plan["report_sha256"], self.record)
         self.assertEqual(TARGET, self.repo.refs["integration"])
+
+    def test_changed_staging_stream_tip_after_preflight_blocks_promotion(self):
+        staging_refs = ("agent-c-staging", "symphony-staging")
+        self.repo.refs["symphony-staging"] = "7" * 40
+        plan = integration.preflight(self.repo, "agent-c-staging", "integration", self.admission,
+                                     staging_refs=staging_refs)
+        self.assertEqual("ready", plan["status"])
+        self.assertEqual(self.repo.refs["symphony-staging"],
+                         plan["staging_stream_snapshot"][1]["commit"])
+        self.report.write_text(json.dumps(plan, sort_keys=True))
+        self.repo.refs["symphony-staging"] = "6" * 40
+        with self.assertRaisesRegex(integration.IntegrationError, "changed since preflight"):
+            integration.promote(self.repo, "agent-c-staging", "integration", self.admission,
+                                 self.report, plan["report_sha256"], self.record,
+                                 staging_refs=staging_refs)
+        self.assertEqual(TARGET, self.repo.resolve("integration"))
 
 
     def test_lock_contention_blocks(self):
