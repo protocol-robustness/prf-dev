@@ -49,6 +49,17 @@ Its script, result, and bare clone are in
 That directory's `SHA256SUMS` SHA-256 is
 `e000cf3b76ee52497c65db1c573ba79b14d8c7eb40b517947b6b5b6b5ee30555`.
 
+## Current workflow gate
+
+`prf-dev doctor --profile evm` reports the environment unsuitable because the
+required `protocol-deployments` and `protocol-robustness-framework` checkout
+paths are unresolved in local configuration. Together with the dirty nested
+submodule state, this prevents producing an accepted strict workspace
+snapshot and running formal repair preflight here. No current authorization
+record or independent trust-policy root is available in this workspace, and
+the conditional signature disposition remains undecided. The fresh dry run is
+the furthest safe step reached; no source ref was updated.
+
 ## Local evidence archive
 
 The raw materials from the `agent-d` PRF workspace were moved intact to:
