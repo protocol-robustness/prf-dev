@@ -136,7 +136,7 @@ def review(submission_path: Path, *, verdict: str, principal: str, key: Path, ev
 
 
 def staging(repo: JJRepository, submission_path: Path, review_path: Path, *, staging_base_ref: str,
-            staged_ref: str, principal: str, key: Path, tests: list[str], trust_path: Path, output: Path) -> dict:
+            staged_ref: str, principal: str, key: Path, execution_receipts: list[dict], trust_path: Path, output: Path) -> dict:
     submitted, reviewed = _read(submission_path), _read(review_path)
     if reviewed.get("verdict") != "approved" or reviewed.get("submission_digest") != _digest(submitted):
         raise RoutineError("staging requires approval bound to the exact submission")
@@ -159,8 +159,7 @@ def staging(repo: JJRepository, submission_path: Path, review_path: Path, *, sta
     successor = next((commit for commit in included if repo.tree(commit) == source_tree), None)
     if not successor:
         raise RoutineError("staging does not include a same-tree successor for the reviewed candidate")
-    if not tests or any(not item.strip() for item in tests):
-        raise RoutineError("staging receipt requires at least one named passing qualification")
+    _verify_execution_receipts(execution_receipts, source_tree, output.parent)
     _, trust_root = _policy(trust_path)
     if submitted.get("trust_policy_root") != trust_root or reviewed.get("trust_policy_root") != trust_root:
         raise RoutineError("submission/review trust policy differs from staging policy")
@@ -171,7 +170,7 @@ def staging(repo: JJRepository, submission_path: Path, review_path: Path, *, sta
               "source_tree": source_tree, "staged_successor_commit": successor,
               "staged_successor_tree": repo.tree(successor), "staging_base_commit": base,
               "staging_result_commit": staged, "staging_result_tree": repo.tree(staged),
-              "included_commits": included, "tests": tests,
+              "included_commits": included, "execution_receipts": execution_receipts,
               "created_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")}
     return _signed(record, role="routine-stager", principal=principal, key=key, output=output)
 
@@ -224,6 +223,25 @@ def _verify_evidence(record: dict, record_path: Path) -> None:
         raise RoutineError("signed evidence digest mismatch")
 
 
+def _verify_execution_receipts(receipts: Any, tree: str, base: Path) -> None:
+    if not isinstance(receipts, list) or not receipts:
+        raise RoutineError("staging requires digest-bound qualification execution receipts")
+    for index, item in enumerate(receipts):
+        if (not isinstance(item, dict) or set(item) != {"command", "status", "tree", "ref", "sha256"}
+                or not isinstance(item.get("command"), str) or not item["command"].strip()
+                or item.get("status") != "passed" or item.get("tree") != tree
+                or not isinstance(item.get("ref"), str) or not item["ref"]
+                or not re.fullmatch(r"[0-9a-f]{64}", str(item.get("sha256", "")))):
+            raise RoutineError(f"qualification execution receipt {index} is malformed or does not bind the candidate tree")
+        path = Path(item["ref"]).expanduser()
+        if not path.is_absolute():
+            path = base / path
+        if path.is_symlink() or not path.is_file():
+            raise RoutineError(f"qualification execution artifact is missing or unsafe: {path}")
+        if hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
+            raise RoutineError(f"qualification execution artifact digest mismatch: {path}")
+
+
 def verify(repo: JJRepository, submission_path: Path, review_path: Path, staging_path: Path, *, trust_path: Path,
            repository_id: str, issue: str, source_ref: str, target_ref: str) -> dict:
     trust, trust_root = _policy(trust_path)
@@ -236,6 +254,7 @@ def verify(repo: JJRepository, submission_path: Path, review_path: Path, staging
         _verify_signature(record, path, trust, expected)
     _verify_evidence(submission_record, submission_path)
     _verify_evidence(review_record, review_path)
+    _verify_execution_receipts(staging_record.get("execution_receipts"), submission_record.get("candidate_tree", ""), staging_path.parent)
     if any(item.get("repository_id") != repository_id for item in (submission_record, review_record, staging_record)):
         raise RoutineError("record is outside the requested repository scope")
     if any(item.get("issue") != issue for item in (submission_record, review_record, staging_record)):

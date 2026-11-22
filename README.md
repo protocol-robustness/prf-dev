@@ -41,7 +41,7 @@ See [ownership](docs/ownership.md), [environment profiles](docs/environment.md),
 
 ## Routine signed candidate pilot
 
-The `prf-dev routine` commands create a candidate submission, independent review, and staging receipt using distinct OpenSSH Ed25519 principals. Records bind exact JJ commit/tree identities, issue and repository IDs, evidence digests, and a separately supplied routine trust-policy root. `routine verify` is offline and checks the signed candidate, reviewer, staging result, source-to-staged-successor tree mapping, and current JJ refs. Keep the trust policy and private keys outside the repository; use separate OS identities or a restricted signing service in production. This initial verifier does not authenticate Symphony process identity or prove the listed test commands ran. Existing Symphony lanes are not yet wired to request these signatures, and unsigned legacy staging records remain outside this pilot.
+The `prf-dev routine` commands create a candidate submission, independent review, and staging receipt using distinct OpenSSH Ed25519 principals. Records bind exact JJ commit/tree identities, issue and repository IDs, evidence digests, and a separately supplied routine trust-policy root. `routine verify` is offline and checks the signed candidate, reviewer, staging result, source-to-staged-successor tree mapping, execution artifacts, and current JJ refs. Keep the trust policy and private keys outside the repository; use separate OS identities or a restricted signing service in production. These signatures and artifacts do not authenticate Symphony process identity or prove which process produced a receipt. Existing Symphony lanes are not yet wired to request these signatures, and unsigned legacy staging records remain outside this pilot.
 
 For a local pilot, prepare a JJ repo with `base`, `candidate`, and `staging` refs, three role-scoped public keys in a `prf-dev.routine-trust-policy.v1` JSON file, and evidence files outside the checkout:
 
@@ -55,7 +55,7 @@ prf-dev routine review --submission /records/submission.json --verdict approved 
   --trust-policy /policy/routine-trust.json --output /records/review.json
 prf-dev routine stage --repo /tmp/candidate --submission /records/submission.json \
   --review /records/review.json --staging-base-ref base --staged-ref staging \
-  --signer stager-1 --key /keys/stager --tests /records/passed-tests.json \
+  --signer stager-1 --key /keys/stager --execution-receipts /records/executions.json \
   --trust-policy /policy/routine-trust.json --output /records/staging.json
 prf-dev routine verify --repo /tmp/candidate --repository-id prf --issue PRO-123 \
   --candidate-ref candidate --staging-ref staging --submission /records/submission.json \
@@ -63,4 +63,4 @@ prf-dev routine verify --repo /tmp/candidate --repository-id prf --issue PRO-123
   --trust-policy /policy/routine-trust.json
 ```
 
-The tests file is a JSON list of qualification command names; the signer asserts those checks passed. It is not execution evidence. The staging pilot accepts a same-tree successor (including a rewritten commit) only when the stager signs the explicit source-to-successor mapping and the successor is in the current staging ancestry. It does not move bookmarks or push.
+The execution-receipts file is a JSON list of `{command,status,tree,ref,sha256}` records. Each must say `passed`, bind the exact candidate tree, and point to a regular artifact whose SHA-256 matches. Stage checks these artifacts before signing; offline verify checks them again. This binds the signed qualification to execution artifacts, but does not independently authenticate the process that produced them. The staging pilot accepts a same-tree successor (including a rewritten commit) only when the stager signs the explicit source-to-successor mapping and the successor is in the current staging ancestry. It does not move bookmarks or push.

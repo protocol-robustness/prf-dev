@@ -48,13 +48,19 @@ class RoutineAttestationTests(unittest.TestCase):
         self.submission = self.root / "submission.json"
         self.review = self.root / "review.json"
         self.stage = self.root / "stage.json"
+        self.execution_log = self.root / "qualification.log"
+        self.execution_log.write_text("fixture command passed against candidate tree\n")
+        import hashlib
+        self.execution_receipts = [{"command": "python fixture qualification", "status": "passed",
+            "tree": self.repo.tree(self.candidate), "ref": str(self.execution_log),
+            "sha256": hashlib.sha256(self.execution_log.read_bytes()).hexdigest()}]
         routine.submission(self.repo, repository_id="fixture", issue="PRO-106", base_ref="test-base",
             candidate_ref="candidate", principal="coder", key=self.keys["coder"], evidence=self.evidence,
             trust_path=self.policy, output=self.submission)
         routine.review(self.submission, verdict="approved", principal="reviewer", key=self.keys["reviewer"],
             evidence=self.evidence, trust_path=self.policy, output=self.review)
         routine.staging(self.repo, self.submission, self.review, staging_base_ref="test-base", staged_ref="staging",
-            principal="stager", key=self.keys["stager"], tests=["python fixture qualification"], trust_path=self.policy,
+            principal="stager", key=self.keys["stager"], execution_receipts=self.execution_receipts, trust_path=self.policy,
             output=self.stage)
 
     def tearDown(self):
@@ -114,14 +120,14 @@ class RoutineAttestationTests(unittest.TestCase):
             evidence=self.evidence, trust_path=self.policy, output=self.review)
         with self.assertRaisesRegex(routine.RoutineError, "coder cannot review their own submission"):
             routine.staging(self.repo, self.submission, self.review, staging_base_ref="test-base", staged_ref="staging",
-                principal="stager", key=self.keys["stager"], tests=["python fixture qualification"], trust_path=self.policy,
+                principal="stager", key=self.keys["stager"], execution_receipts=self.execution_receipts, trust_path=self.policy,
                 output=self.stage)
         self.review.unlink(); self.review.with_name(self.review.name + ".sig").unlink()
         routine.review(self.submission, verdict="approved", principal="reviewer", key=self.keys["reviewer"],
             evidence=self.evidence, trust_path=self.policy, output=self.review)
         self.stage.unlink(); self.stage.with_name(self.stage.name + ".sig").unlink()
         routine.staging(self.repo, self.submission, self.review, staging_base_ref="test-base", staged_ref="staging",
-            principal="stager", key=self.keys["stager"], tests=["python fixture qualification"], trust_path=self.policy,
+            principal="stager", key=self.keys["stager"], execution_receipts=self.execution_receipts, trust_path=self.policy,
             output=self.stage)
         receipt = json.loads(self.stage.read_text())
         receipt["staging_result_tree"] = "0" * 40

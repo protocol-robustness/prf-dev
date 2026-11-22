@@ -1278,14 +1278,14 @@ def cmd_routine_stage(args: argparse.Namespace) -> int:
     _check_routine_record(Path(args.review), "review")
     _check_schema(_load_json(Path(args.trust_policy)), "routine-trust-policy.v1.json")
     try:
-        tests = json.loads(Path(args.tests).read_text(encoding="utf-8"))
+        receipts = json.loads(Path(args.execution_receipts).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise PrfDevError("--tests must be JSON array of passed qualification command strings") from exc
-    if not isinstance(tests, list) or any(not isinstance(test, str) for test in tests):
-        raise PrfDevError("--tests must be JSON array of passed qualification command strings")
+        raise PrfDevError("--execution-receipts must be a JSON array of digest-bound execution receipts") from exc
+    if not isinstance(receipts, list):
+        raise PrfDevError("--execution-receipts must be a JSON array of digest-bound execution receipts")
     value = routine_staging(JJRepository(args.repo), Path(args.submission), Path(args.review),
         staging_base_ref=args.staging_base_ref, staged_ref=args.staged_ref, principal=args.signer,
-        key=Path(args.key), tests=tests, trust_path=Path(args.trust_policy), output=Path(args.output))
+        key=Path(args.key), execution_receipts=receipts, trust_path=Path(args.trust_policy), output=Path(args.output))
     print(json.dumps(value, indent=2, sort_keys=True))
     return 0
 
@@ -1465,7 +1465,7 @@ def build_parser() -> argparse.ArgumentParser:
         review_cmd.add_argument("--" + name, required=True)
     review_cmd.set_defaults(func=cmd_routine_review)
     stage_cmd = rs.add_parser("stage")
-    for name in ("repo", "submission", "review", "staging-base-ref", "staged-ref", "signer", "key", "tests", "trust-policy", "output"):
+    for name in ("repo", "submission", "review", "staging-base-ref", "staged-ref", "signer", "key", "execution-receipts", "trust-policy", "output"):
         stage_cmd.add_argument("--" + name, required=True)
     stage_cmd.set_defaults(func=cmd_routine_stage)
     verify_cmd = rs.add_parser("verify")

@@ -28,10 +28,26 @@ rehearsal ref as permission to rewrite or publish history.
 A read-only check on 2026-11-22 found `/home/user/Code/prf-evm` on
 `codex/prf-evm-candidate-context-binding` at
 `da87bcdb9c31d0143dd02897373beb471ce1318d`; Git reported a modified
-`lib/sp1-contracts` submodule. The archived rehearsal instead used candidate
-`4762c7363899e447c44bd1862bcb43b49a1966a7`. This newer checkout observation
-does not update or qualify the archived plan. The submodule state was not
-changed during this cleanup.
+`lib/sp1-contracts` submodule. Recursive status reports a modified
+`contracts/lib/openzeppelin-contracts/.prettierrc`; its worktree blob hash
+matches the blob at that nested checkout's HEAD, but Git still reports it
+modified and `git diff` fails while indexing it. This discrepancy remains
+unresolved and blocks a clean strict preflight. No source or submodule files
+were changed during this cleanup.
+
+The archived rehearsal used earlier candidate
+`4762c7363899e447c44bd1862bcb43b49a1966a7`. A fresh conditional dry run was
+then performed against current candidate `da87bcdb9c31d0143dd02897373beb471ce1318d`
+in a local bare clone. It reports proposed target
+`89520b8c65d1204b29d11a7d7c5486040b3aec17`, preserving tree
+`d5026ddb31e5665928f583e271add6917318e64a` and binary diff SHA-256
+`399167546e18586487c52c1e31bd37ddfdb18fc68fc917392cbdb9c74096c25a`.
+The rehearsal branch remained at the source revision. The target assumes the
+same conditional signature-stripping disposition and has no authorization.
+Its script, result, and bare clone are in
+`/home/user/Code/prf-dev/.prf/repair-evidence/evm-metadata-repair-refresh-2026-11-22/`.
+That directory's `SHA256SUMS` SHA-256 is
+`e000cf3b76ee52497c65db1c573ba79b14d8c7eb40b517947b6b5b6b5ee30555`.
 
 ## Local evidence archive
 

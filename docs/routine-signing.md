@@ -6,7 +6,7 @@ Generate Ed25519 keys with OpenSSH (`ssh-keygen -t ed25519`). Keep each private 
 
 For rotation, publish a new policy version with the replacement key and an explicit effective time in the surrounding operator change record. Retain prior policy snapshots for historical verification; do not edit old snapshots in place. For revocation, mark the principal revoked in the current policy and distribute the replacement policy. Current verification fails closed for revoked keys, so historical verification against an old policy must be reported as such and must not be represented as current authorization.
 
-Routine signed records are credential attestations, not proof that a specific model or process acted. `routine stage --tests` accepts names of checks asserted by the staging signer; the pilot does not execute or independently validate those commands. Production integration must only issue the staging signature after the owning staging workflow has run and recorded its checks. Legacy unsigned submissions remain unsigned and must not be backfilled as signed.
+Routine signed records are credential attestations, not proof that a specific model or process acted. `routine stage --execution-receipts` requires digest-bound artifacts for passed checks on the exact candidate tree and verifies those artifacts both before signing and during offline verification. The pilot still does not authenticate the process that produced them; the owning staging lane must generate and retain these receipts from its real qualification run. Legacy unsigned submissions remain unsigned and must not be backfilled as signed.
 
 ## Interactive workspace authentication
 

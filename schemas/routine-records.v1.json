@@ -39,7 +39,7 @@
     },
     "staging": {
       "type": "object", "additionalProperties": false,
-      "required": ["schema", "issue", "repository_id", "submission_digest", "trust_policy_root", "review_digest", "source_commit", "source_tree", "staged_successor_commit", "staged_successor_tree", "staging_base_commit", "staging_result_commit", "staging_result_tree", "included_commits", "tests", "created_at", "signature"],
+      "required": ["schema", "issue", "repository_id", "submission_digest", "trust_policy_root", "review_digest", "source_commit", "source_tree", "staged_successor_commit", "staged_successor_tree", "staging_base_commit", "staging_result_commit", "staging_result_tree", "included_commits", "execution_receipts", "created_at", "signature"],
       "properties": {
         "schema": {"const": "prf-dev.routine-staging-receipt.v1"}, "issue": {"type": "string"}, "repository_id": {"type": "string"},
         "submission_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}, "trust_policy_root": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
@@ -49,7 +49,11 @@
         "staging_base_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"}, "staging_result_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
         "staging_result_tree": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
         "included_commits": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "^[0-9a-f]{40}$"}},
-        "tests": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+        "execution_receipts": {"type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": false,
+          "required": ["command", "status", "tree", "ref", "sha256"],
+          "properties": {"command": {"type": "string", "minLength": 1}, "status": {"const": "passed"},
+            "tree": {"type": "string", "pattern": "^[0-9a-f]{40}$"}, "ref": {"type": "string", "minLength": 1},
+            "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}},
         "created_at": {"type": "string", "format": "date-time"}, "signature": {"$ref": "#/$defs/signature"}
       }
     }
