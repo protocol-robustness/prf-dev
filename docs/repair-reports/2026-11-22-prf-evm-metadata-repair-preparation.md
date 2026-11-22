@@ -44,21 +44,34 @@ in a local bare clone. It reports proposed target
 `399167546e18586487c52c1e31bd37ddfdb18fc68fc917392cbdb9c74096c25a`.
 The rehearsal branch remained at the source revision. The target assumes the
 same conditional signature-stripping disposition and has no authorization.
-Its script, result, and bare clone are in
+Its script, result, bare clone, strict workspace snapshot, snapshot verification,
+and local reproducibility config are in
 `/home/user/Code/prf-dev/.prf/repair-evidence/evm-metadata-repair-refresh-2026-11-22/`.
 That directory's `SHA256SUMS` SHA-256 is
-`e000cf3b76ee52497c65db1c573ba79b14d8c7eb40b517947b6b5b6b5ee30555`.
+`65d3189f79faebab91695e3401217cb60399ca50a790f32b1223ce55236ac989`.
 
-## Current workflow gate
+## Current workflow state
 
-`prf-dev doctor --profile evm` reports the environment unsuitable because the
-required `protocol-deployments` and `protocol-robustness-framework` checkout
-paths are unresolved in local configuration. Together with the dirty nested
-submodule state, this prevents producing an accepted strict workspace
-snapshot and running formal repair preflight here. No current authorization
-record or independent trust-policy root is available in this workspace, and
-the conditional signature disposition remains undecided. The fresh dry run is
-the furthest safe step reached; no source ref was updated.
+The initial status check reported a dirty nested OpenZeppelin submodule, but
+subsequent checks found the PRF-EVM checkout and both nested submodules clean;
+the earlier `.prettierrc` status no longer reproduced. A strict `core` profile
+snapshot was then created with a temporary local config that binds PRF-EVM
+`da87bcdb9c31d0143dd02897373beb471ce1318d` and PRF framework
+`31a821e9e93aa5ae626cb10cefe432218d368f69`. The framework snapshot is a clean
+Git checkout with the same tree as the clean `agent-d` Jujutsu revision. The
+workspace snapshot root is
+`sha256:b3e9cfb79a64dee85a392edc7ed8ef2632e57897cbbaef41975f3d909552801f`.
+Offline snapshot verification confirms declared-input identity; execution and
+authorization remain unknown. The snapshot, verification report, and
+reproducible local config are in the refresh archive.
+
+The host-wide `prf-dev` configuration is unchanged. The temporary config uses
+the `core` profile because the EVM profile's protocol-deployments checkout is
+not configured; the repair snapshot includes only the PRF framework hasher and
+PRF-EVM source. Formal repair preflight still requires a signed authorization
+and an independently supplied trust-policy root. Full independent review and
+the explicit signature disposition also remain outstanding. No PRF-EVM ref
+was updated, and no `agent-c-staging` push or merge was performed.
 
 ## Local evidence archive
 
