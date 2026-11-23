@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 import sys
 import shutil
@@ -140,9 +141,26 @@ class IntegrationPromotionTests(unittest.TestCase):
         self.temp.cleanup()
 
     def write_preflight(self):
-        plan = integration.preflight(self.repo, "agent-c-staging", "integration", self.admission)
+        stability_report = self.write_stability_report(("agent-c-staging",))
+        plan = integration.preflight(
+            self.repo, "agent-c-staging", "integration", self.admission,
+            stability_report=stability_report, require_stability=True,
+        )
         self.report.write_text(json.dumps(plan, sort_keys=True))
         return plan
+
+    def write_stability_report(self, refs=("agent-c-staging",)):
+        now = int(time.time())
+        for ref in refs:
+            self.repo.refs.setdefault(ref, SOURCE)
+            self.repo.trees.setdefault(SOURCE, TREE)
+        snapshot = integration.staging_stability_snapshot(self.repo, refs, observed_at=now - 600)
+        snapshot_path = self.root / f"stability-start-{len(list(self.root.glob('stability-start-*.json')))}.json"
+        snapshot_path.write_text(json.dumps(snapshot, sort_keys=True))
+        report = integration.check_staging_stability(self.repo, snapshot_path, min_stable_seconds=600, now=now)
+        report_path = self.root / f"stability-check-{len(list(self.root.glob('stability-check-*.json')))}.json"
+        report_path.write_text(json.dumps(report, sort_keys=True))
+        return report_path
 
     def test_preflight_records_exact_fast_forward_and_tree(self):
         plan = self.write_preflight()
@@ -156,6 +174,32 @@ class IntegrationPromotionTests(unittest.TestCase):
         self.assertEqual(self.repo.included, [item["commit"] for item in plan["included_changes"]])
         self.assertEqual(["main@origin"], self.repo.fetches)
         self.assertEqual(plan["report_sha256"], integration._sha(integration._json_bytes({k:v for k,v in plan.items() if k != "report_sha256"})))
+
+    def test_preflight_requires_stability_when_requested(self):
+        plan = integration.preflight(
+            self.repo, "agent-c-staging", "integration", self.admission, require_stability=True,
+        )
+        self.assertEqual("blocked", plan["status"])
+        self.assertTrue(any("stability report is required" in item for item in plan["blockers"]))
+
+    def test_stability_check_blocks_short_window_and_changed_refs(self):
+        now = int(time.time())
+        snapshot = integration.staging_stability_snapshot(
+            self.repo, ("agent-c-staging",), observed_at=now,
+        )
+        snapshot_path = self.root / "short-window-snapshot.json"
+        snapshot_path.write_text(json.dumps(snapshot))
+        short = integration.check_staging_stability(
+            self.repo, snapshot_path, min_stable_seconds=600, now=now,
+        )
+        self.assertEqual("blocked", short["status"])
+        self.repo.refs["agent-c-staging"] = "7" * 40
+        self.repo.trees["7" * 40] = "6" * 40
+        changed = integration.check_staging_stability(
+            self.repo, snapshot_path, min_stable_seconds=600, now=now + 600,
+        )
+        self.assertEqual("blocked", changed["status"])
+        self.assertIn("staging refs changed since the stability snapshot", changed["blockers"])
 
     def test_preflight_lineage_audit_uses_protected_staging_when_source_is_candidate_id(self):
         protected_staging = "f" * 40
@@ -325,13 +369,17 @@ class IntegrationPromotionTests(unittest.TestCase):
     def test_changed_staging_stream_tip_after_preflight_blocks_promotion(self):
         staging_refs = ("agent-c-staging", "symphony-staging")
         self.repo.refs["symphony-staging"] = "7" * 40
+        self.repo.trees["7" * 40] = "6" * 40
+        stability_report = self.write_stability_report(staging_refs)
         plan = integration.preflight(self.repo, "agent-c-staging", "integration", self.admission,
-                                     staging_refs=staging_refs)
+                                     staging_refs=staging_refs, stability_report=stability_report,
+                                     require_stability=True)
         self.assertEqual("ready", plan["status"])
         self.assertEqual(self.repo.refs["symphony-staging"],
                          plan["staging_stream_snapshot"][1]["commit"])
         self.report.write_text(json.dumps(plan, sort_keys=True))
         self.repo.refs["symphony-staging"] = "6" * 40
+        self.repo.trees["6" * 40] = "5" * 40
         with self.assertRaisesRegex(integration.IntegrationError, "changed since preflight"):
             integration.promote(self.repo, "agent-c-staging", "integration", self.admission,
                                  self.report, plan["report_sha256"], self.record,
@@ -360,8 +408,10 @@ class IntegrationPromotionTests(unittest.TestCase):
 
     def test_promotion_rechecks_the_same_multiple_staging_streams_as_preflight(self):
         staging_refs = ("agent-c-staging", "symphony-staging")
+        stability_report = self.write_stability_report(staging_refs)
         plan = integration.preflight(
-            self.repo, "agent-c-staging", "integration", self.admission, staging_refs=staging_refs
+            self.repo, "agent-c-staging", "integration", self.admission, staging_refs=staging_refs,
+            stability_report=stability_report, require_stability=True,
         )
         self.report.write_text(json.dumps(plan, sort_keys=True))
         with patch("prf_dev.integration.preflight", wraps=integration.preflight) as fresh_preflight:
@@ -390,7 +440,8 @@ class IntegrationPromotionTests(unittest.TestCase):
             **self.stage_doc, "validation_evidence": [],
         }))
         result = integration.trigger(self.repo, "agent-c-staging", "integration", reviewer, stage,
-                                     "PRO-94", "reviewer-1", self.root / "records")
+                                     "PRO-94", "reviewer-1", self.root / "records",
+                                     stability_report=self.write_stability_report(("agent-c-staging", "symphony-staging")))
         self.assertEqual("blocked", result["status"])
         self.assertEqual(TARGET, self.repo.refs["integration"])
 
@@ -407,7 +458,8 @@ class IntegrationPromotionTests(unittest.TestCase):
             }],
         }))
         result = integration.trigger(self.repo, "agent-c-staging", "integration", reviewer, stage,
-                                     "PRO-94", "reviewer-1", self.root / "records")
+                                     "PRO-94", "reviewer-1", self.root / "records",
+                                     stability_report=self.write_stability_report(("agent-c-staging", "symphony-staging")))
         self.assertEqual("promoted", result["status"], result)
         self.assertEqual(SOURCE, self.repo.refs["integration"])
         admission = json.loads(Path(result["admission_record"]).read_text())
@@ -746,7 +798,21 @@ class RealJJInspectionTests(unittest.TestCase):
         }))
         report_path = evidence_dir / "preflight.json"
         record_path = evidence_dir / "promotion.json"
-        report = integration.preflight(repo, "agent-c-staging", "integration", admission, main_ref="main@origin")
+        now = int(time.time())
+        stability_snapshot = integration.staging_stability_snapshot(
+            repo, ("agent-c-staging",), observed_at=now - 600,
+        )
+        stability_snapshot_path = evidence_dir / "stability-start.json"
+        stability_snapshot_path.write_text(json.dumps(stability_snapshot, sort_keys=True))
+        stability_report = integration.check_staging_stability(
+            repo, stability_snapshot_path, min_stable_seconds=600, now=now,
+        )
+        stability_report_path = evidence_dir / "stability-check.json"
+        stability_report_path.write_text(json.dumps(stability_report, sort_keys=True))
+        report = integration.preflight(
+            repo, "agent-c-staging", "integration", admission, main_ref="main@origin",
+            stability_report=stability_report_path, require_stability=True,
+        )
         report_path.write_text(json.dumps(report, sort_keys=True))
         return repo, base, source, admission, report_path, report["report_sha256"], record_path, evidence
 

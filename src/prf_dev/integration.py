@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 from typing import Any, Callable
 
 
@@ -14,6 +15,7 @@ _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _WORKSPACE_ROW = re.compile(r"([^|;]+)\|([0-9a-f]{40});")
 _OPID = re.compile(r"^[0-9a-f]{128}$")
+_STABILITY_REPORT_MAX_AGE_SECONDS = 600
 
 
 class IntegrationError(Exception):
@@ -399,10 +401,21 @@ def _admission_blockers(document: Any, source: str, target: str, tree: str, targ
 
 def preflight(repo: JJRepository, source_ref: str, target_ref: str, admission_path: str | Path,
               staging_refs: tuple[str, ...] = ("agent-c-staging",),
-              main_ref: str = "main@origin", allow_main_recovery: bool = False) -> dict[str, Any]:
+              main_ref: str = "main@origin", allow_main_recovery: bool = False,
+              stability_report: str | Path | None = None,
+              require_stability: bool = False) -> dict[str, Any]:
     blockers: list[str] = []
     admission_file = Path(admission_path).expanduser().resolve()
     workspace_audit: dict[str, Any] | None = None
+    stability_evidence = None
+    if require_stability:
+        if stability_report is None:
+            blockers.append("a successful staging stability report is required for integration preflight")
+        else:
+            try:
+                stability_evidence = verify_stability_report(repo, stability_report, staging_refs)
+            except IntegrationError as exc:
+                blockers.append(str(exc))
     try:
         admission_bytes = admission_file.read_bytes()
         admission = json.loads(admission_bytes)
@@ -454,6 +467,7 @@ def preflight(repo: JJRepository, source_ref: str, target_ref: str, admission_pa
             # preflight digest binds these tips; promote recomputes preflight
             # under the promotion lock and rejects any changed stream tip.
             "staging_stream_snapshot": workspace_audit.get("staging_refs", []),
+            "stability_report": stability_evidence,
             "included_changes": changes,
             "workspace_audit": workspace_audit,
             "admission_record": {"path": str(admission_file), "sha256": _sha(admission_bytes), **summary},
@@ -464,6 +478,7 @@ def preflight(repo: JJRepository, source_ref: str, target_ref: str, admission_pa
                   "repository": str(repo.root), "source_ref": source_ref, "target_ref": target_ref,
                   "staging_refs": [],
                   "staging_stream_snapshot": [],
+                  "stability_report": stability_evidence,
                   "admission_record": {"path": str(admission_file), "sha256": _sha(admission_bytes)},
                   "included_changes": [], "workspace_audit": workspace_audit,
                   "blockers": blockers + [str(exc)]}
@@ -534,6 +549,180 @@ def audit_workspaces(repo: JJRepository, staging_ref: str = "agent-c-staging",
     }
 
 
+def staging_stability_snapshot(repo: JJRepository,
+                               staging_refs: tuple[str, ...] = ("agent-c-staging", "symphony-staging"),
+                               *, observed_at: int | None = None) -> dict[str, Any]:
+    """Capture a timestamped, content-bound snapshot of protected staging tips."""
+    if not staging_refs or len(set(staging_refs)) != len(staging_refs):
+        raise IntegrationError("at least one distinct staging ref is required")
+    refs = []
+    for ref in staging_refs:
+        commit = repo.resolve(ref)
+        refs.append({"ref": ref, "commit": commit, "tree": repo.tree(commit)})
+    report: dict[str, Any] = {
+        "schema": "prf-dev.integration-stability-snapshot.v1",
+        "status": "observed",
+        "repository": str(repo.root),
+        "observed_at": int(time.time()) if observed_at is None else observed_at,
+        "staging_refs": refs,
+    }
+    report["snapshot_sha256"] = _sha(_json_bytes(report))
+    return report
+
+
+def load_staging_stability_snapshot(repo: JJRepository, snapshot_path: str | Path,
+                                    staging_refs: tuple[str, ...]) -> dict[str, Any]:
+    path = Path(snapshot_path).expanduser()
+    if path.is_symlink() or not path.is_file():
+        raise IntegrationError("staging stability snapshot is missing or unsafe")
+    try:
+        snapshot = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise IntegrationError("cannot read valid staging stability snapshot") from exc
+    if not isinstance(snapshot, dict):
+        raise IntegrationError("staging stability snapshot must be a JSON object")
+    digest = snapshot.get("snapshot_sha256")
+    unsigned = {key: value for key, value in snapshot.items() if key != "snapshot_sha256"}
+    if (snapshot.get("schema") != "prf-dev.integration-stability-snapshot.v1"
+            or digest != _sha(_json_bytes(unsigned))):
+        raise IntegrationError("staging stability snapshot schema or digest is invalid")
+    observed_at = snapshot.get("observed_at")
+    if not isinstance(observed_at, int) or isinstance(observed_at, bool) or observed_at < 0:
+        raise IntegrationError("staging stability snapshot timestamp is malformed")
+    if snapshot.get("repository") != str(repo.root):
+        raise IntegrationError("staging stability snapshot belongs to a different repository")
+    refs = snapshot.get("staging_refs")
+    if (not isinstance(refs, list) or [item.get("ref") for item in refs if isinstance(item, dict)] != list(staging_refs)
+            or len(refs) != len(staging_refs)
+            or any(not isinstance(item, dict) or set(item) != {"ref", "commit", "tree"}
+                   or not _HEX40.fullmatch(str(item.get("commit", "")))
+                   or not _HEX40.fullmatch(str(item.get("tree", ""))) for item in refs)):
+        raise IntegrationError("staging stability snapshot does not bind the required staging refs")
+    return snapshot
+
+
+def check_staging_stability(repo: JJRepository, snapshot_path: str | Path,
+                            min_stable_seconds: int = 600, *, now: int | None = None) -> dict[str, Any]:
+    """Verify staging tips still match a prior snapshot after a quiet interval."""
+    blockers: list[str] = []
+    try:
+        snapshot = json.loads(Path(snapshot_path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        snapshot = None
+        blockers.append(f"cannot read valid stability snapshot: {type(exc).__name__}")
+
+    current_refs: list[dict[str, str]] = []
+    observed_at = None
+    snapshot_digest = None
+    if not isinstance(snapshot, dict):
+        blockers.append("stability snapshot must be a JSON object")
+    else:
+        expected_digest = snapshot.get("snapshot_sha256")
+        unsigned = {key: value for key, value in snapshot.items() if key != "snapshot_sha256"}
+        if (snapshot.get("schema") != "prf-dev.integration-stability-snapshot.v1"
+                or expected_digest != _sha(_json_bytes(unsigned))):
+            blockers.append("stability snapshot schema or digest is invalid")
+        if snapshot.get("repository") != str(repo.root):
+            blockers.append("stability snapshot belongs to a different repository")
+        observed_at = snapshot.get("observed_at")
+        snapshot_digest = expected_digest
+        refs = snapshot.get("staging_refs")
+        if (not isinstance(observed_at, int) or isinstance(observed_at, bool) or observed_at < 0
+                or not isinstance(refs, list) or not refs):
+            blockers.append("stability snapshot has malformed timestamp or staging refs")
+        elif any(not isinstance(item, dict) or set(item) != {"ref", "commit", "tree"}
+                 or not isinstance(item.get("ref"), str)
+                 or not _HEX40.fullmatch(str(item.get("commit", "")))
+                 or not _HEX40.fullmatch(str(item.get("tree", ""))) for item in refs):
+            blockers.append("stability snapshot contains malformed ref identities")
+        else:
+            refs_tuple = tuple(item["ref"] for item in refs)
+            if len(set(refs_tuple)) != len(refs_tuple):
+                blockers.append("stability snapshot contains duplicate refs")
+            try:
+                current_refs = staging_stability_snapshot(repo, refs_tuple)["staging_refs"]
+            except IntegrationError as exc:
+                blockers.append(str(exc))
+
+    current_time = int(time.time()) if now is None else now
+    elapsed = current_time - observed_at if isinstance(observed_at, int) and not isinstance(observed_at, bool) else None
+    if not isinstance(min_stable_seconds, int) or isinstance(min_stable_seconds, bool) or min_stable_seconds < 1:
+        blockers.append("minimum stability interval must be a positive whole number of seconds")
+    elif elapsed is not None and elapsed < min_stable_seconds:
+        blockers.append(f"staging stability window is too short: {elapsed}s observed, {min_stable_seconds}s required")
+    if isinstance(observed_at, int) and current_time < observed_at:
+        blockers.append("stability check time precedes the snapshot time")
+    if isinstance(snapshot, dict) and current_refs and current_refs != snapshot.get("staging_refs"):
+        blockers.append("staging refs changed since the stability snapshot")
+
+    report: dict[str, Any] = {
+        "schema": "prf-dev.integration-stability-check.v1",
+        "status": "stable" if not blockers else "blocked",
+        "repository": str(repo.root),
+        "checked_at": current_time,
+        "snapshot_sha256": snapshot_digest,
+        "snapshot_staging_refs": snapshot.get("staging_refs", []) if isinstance(snapshot, dict) else [],
+        "current_staging_refs": current_refs,
+        "observed_seconds": elapsed,
+        "required_seconds": min_stable_seconds,
+        "blockers": blockers,
+    }
+    report["report_sha256"] = _sha(_json_bytes(report))
+    return report
+
+
+def verify_stability_report(repo: JJRepository, report_path: str | Path,
+                            staging_refs: tuple[str, ...], *, now: int | None = None) -> dict[str, Any]:
+    """Validate a fresh, successful quiet-window report against current refs."""
+    path = Path(report_path).expanduser()
+    if path.is_symlink() or not path.is_file():
+        raise IntegrationError("staging stability report is missing or unsafe")
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise IntegrationError("cannot read valid staging stability report") from exc
+    if not isinstance(report, dict):
+        raise IntegrationError("staging stability report must be a JSON object")
+    digest = report.get("report_sha256")
+    unsigned = {key: value for key, value in report.items() if key != "report_sha256"}
+    if digest != _sha(_json_bytes(unsigned)):
+        raise IntegrationError("staging stability report digest is invalid")
+    if report.get("schema") != "prf-dev.integration-stability-check.v1" or report.get("status") != "stable":
+        raise IntegrationError("staging stability report is not successful")
+    if report.get("blockers") != []:
+        raise IntegrationError("staging stability report contains blockers")
+    if report.get("repository") != str(repo.root):
+        raise IntegrationError("staging stability report belongs to a different repository")
+    checked_at = report.get("checked_at")
+    current_time = int(time.time()) if now is None else now
+    if (not isinstance(checked_at, int) or isinstance(checked_at, bool) or checked_at < 0
+            or checked_at > current_time
+            or current_time - checked_at > _STABILITY_REPORT_MAX_AGE_SECONDS):
+        raise IntegrationError("staging stability report is stale or has an invalid timestamp")
+    observed = report.get("observed_seconds")
+    required = report.get("required_seconds")
+    if (not isinstance(observed, int) or isinstance(observed, bool)
+            or not isinstance(required, int) or isinstance(required, bool)
+            or required < 600 or observed < required):
+        raise IntegrationError("staging stability report does not prove the required 600-second quiet interval")
+    refs = report.get("current_staging_refs")
+    if (not isinstance(refs, list) or [item.get("ref") for item in refs if isinstance(item, dict)] != list(staging_refs)
+            or len(refs) != len(staging_refs)):
+        raise IntegrationError("staging stability report does not cover the required staging refs")
+    if any(not isinstance(item, dict) or set(item) != {"ref", "commit", "tree"}
+           or not _HEX40.fullmatch(str(item.get("commit", "")))
+           or not _HEX40.fullmatch(str(item.get("tree", ""))) for item in refs):
+        raise IntegrationError("staging stability report contains malformed ref identities")
+    snapshot_refs = report.get("snapshot_staging_refs")
+    if snapshot_refs != refs:
+        raise IntegrationError("staging stability report snapshot and check refs disagree")
+    current = staging_stability_snapshot(repo, staging_refs=staging_refs)["staging_refs"]
+    if refs != current:
+        raise IntegrationError("staging refs changed after the stability check")
+    return {"path": str(path.resolve()), "report_sha256": digest, "checked_at": checked_at,
+            "observed_seconds": observed, "required_seconds": required, "staging_refs": current}
+
+
 def _repo_lock(repo: JJRepository) -> Path:
     pointer = repo.root / ".jj" / "repo"
     if pointer.is_file():
@@ -597,6 +786,9 @@ def promote(repo: JJRepository, source_ref: str, target_ref: str, admission_path
     if (saved.get("schema") != "prf-dev.integration-preflight.v2"
             or saved.get("status") != "ready" or saved.get("repository") != str(repo.root)):
         raise IntegrationError("preflight is not ready for this repository")
+    stability = saved.get("stability_report")
+    if not isinstance(stability, dict) or not stability.get("path"):
+        raise IntegrationError("preflight does not contain a verified staging stability report")
 
     lock_path = _repo_lock(repo)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -607,7 +799,8 @@ def promote(repo: JJRepository, source_ref: str, target_ref: str, admission_path
             raise IntegrationError("another integration promotion holds the repository lock") from exc
         fresh = preflight(repo, source_ref, target_ref, admission_path, staging_refs=staging_refs,
                           main_ref=main_ref or saved.get("main", {}).get("ref", "main@origin"),
-                          allow_main_recovery=allow_main_recovery or saved.get("main_recovery", False))
+                          allow_main_recovery=allow_main_recovery or saved.get("main_recovery", False),
+                          stability_report=stability["path"], require_stability=True)
         if fresh["status"] != "ready" or fresh["report_sha256"] != expected_preflight_sha256:
             raise IntegrationError("bookmarks or evidence changed since preflight; requalification required")
         record_file = Path(record_path).expanduser().resolve()
@@ -741,7 +934,8 @@ def verify(repo: JJRepository, record_path: str | Path) -> dict[str, Any]:
 
 def trigger(repo: JJRepository, source_ref: str, target_ref: str, review_path: str | Path,
             staging_path: str | Path, issue: str, reviewer: str, records_dir: str | Path,
-            authorize_promoter: Callable[[], dict[str, Any]] | None = None) -> dict[str, Any]:
+            authorize_promoter: Callable[[], dict[str, Any]] | None = None,
+            stability_report: str | Path | None = None) -> dict[str, Any]:
     """Auto-promote only a newly admitted, exactly reviewed fast-forward candidate."""
     if target_ref != "integration":
         return {"schema": "prf-dev.integration-trigger.v1", "status": "blocked",
@@ -908,7 +1102,8 @@ def trigger(repo: JJRepository, source_ref: str, target_ref: str, review_path: s
         return blocked(f"cannot persist admission record: {type(exc).__name__}")
 
     staging_refs = ("agent-c-staging", "symphony-staging")
-    report = preflight(repo, source_ref, target_ref, admission_path, staging_refs=staging_refs)
+    report = preflight(repo, source_ref, target_ref, admission_path, staging_refs=staging_refs,
+                       stability_report=stability_report, require_stability=True)
     _replace_json(preflight_path, report)
     if report.get("status") != "ready":
         return {"schema": "prf-dev.integration-trigger.v1", "status": "blocked",

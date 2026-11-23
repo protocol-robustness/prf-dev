@@ -1,5 +1,8 @@
 import json
+import hashlib
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -48,11 +51,32 @@ class RoutineAttestationTests(unittest.TestCase):
         self.submission = self.root / "submission.json"
         self.review = self.root / "review.json"
         self.stage = self.root / "stage.json"
-        self.execution_log = self.root / "qualification.log"
-        self.execution_log.write_text("fixture command passed against candidate tree\n")
-        import hashlib
+        self.execution_log = self.root / "qualification.json"
+        candidate_tree = self.repo.tree(self.candidate)
+        argv = ["python", "fixture", "qualification"]
+        self.execution_log.write_text(json.dumps({
+            "schema": "symphony.command-execution.v1",
+            "argv": argv,
+            "runner_argv": [
+                shutil.which("bwrap") or "/usr/bin/bwrap", "--die-with-parent", "--unshare-user",
+                "--unshare-pid", "--unshare-net", "--cap-drop", "ALL", "--ro-bind", "/", "/", "--proc", "/proc",
+                "--dev", "/dev", "--tmpfs", "/run", "--tmpfs", "/tmp", "--bind",
+                str(self.repo_path), str(self.repo_path), "--chdir", str(self.repo_path),
+                *sum((["--ro-bind", "/dev/null", str(key)] for key in self.keys.values()), []),
+                "--", *argv,
+            ],
+            "masked_signer_keys": [str(key.resolve()) for key in self.keys.values()],
+            "command": shlex.join(argv),
+            "cwd": str(self.repo_path),
+            "candidate_tree_before": candidate_tree,
+            "candidate_tree_after": candidate_tree,
+            "started_at_unix_ns": 1,
+            "finished_at_unix_ns": 2,
+            "exit_code": 0,
+            "output": "fixture command passed against candidate tree\n",
+        }))
         self.execution_receipts = [{"command": "python fixture qualification", "status": "passed",
-            "tree": self.repo.tree(self.candidate), "ref": str(self.execution_log),
+            "tree": candidate_tree, "ref": str(self.execution_log),
             "sha256": hashlib.sha256(self.execution_log.read_bytes()).hexdigest()}]
         routine.submission(self.repo, repository_id="fixture", issue="PRO-106", base_ref="test-base",
             candidate_ref="candidate", principal="coder", key=self.keys["coder"], evidence=self.evidence,
@@ -99,6 +123,40 @@ class RoutineAttestationTests(unittest.TestCase):
     def test_candidate_mutation_invalidates_commit_binding(self):
         with self.assertRaisesRegex(routine.RoutineError, "candidate commit/tree"):
             self.verify(source="test-base")
+
+    def test_staging_admission_rejects_nonzero_command_artifact_even_with_matching_digest(self):
+        artifact = json.loads(self.execution_log.read_text())
+        artifact["exit_code"] = 7
+        self.execution_log.write_text(json.dumps(artifact))
+        receipts = [dict(self.execution_receipts[0])]
+        receipts[0]["sha256"] = hashlib.sha256(self.execution_log.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(routine.RoutineError, "successful isolated command"):
+            routine.staging(self.repo, self.submission, self.review,
+                staging_base_ref="test-base", staged_ref="staging", principal="stager",
+                key=self.keys["stager"], execution_receipts=receipts, trust_path=self.policy,
+                output=self.root / "rejected-stage.json")
+
+        artifact["exit_code"] = 0
+        artifact["candidate_tree_after"] = "0" * 40
+        self.execution_log.write_text(json.dumps(artifact))
+        receipts[0]["sha256"] = hashlib.sha256(self.execution_log.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(routine.RoutineError, "successful isolated command"):
+            routine.staging(self.repo, self.submission, self.review,
+                staging_base_ref="test-base", staged_ref="staging", principal="stager",
+                key=self.keys["stager"], execution_receipts=receipts, trust_path=self.policy,
+                output=self.root / "rejected-tree-stage.json")
+
+    def test_staging_admission_rejects_execution_without_isolated_signer_boundary(self):
+        artifact = json.loads(self.execution_log.read_text())
+        artifact["runner_argv"].remove("--unshare-net")
+        self.execution_log.write_text(json.dumps(artifact))
+        receipts = [dict(self.execution_receipts[0])]
+        receipts[0]["sha256"] = hashlib.sha256(self.execution_log.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(routine.RoutineError, "isolated command"):
+            routine.staging(self.repo, self.submission, self.review,
+                staging_base_ref="test-base", staged_ref="staging", principal="stager",
+                key=self.keys["stager"], execution_receipts=receipts, trust_path=self.policy,
+                output=self.root / "rejected-isolation-stage.json")
 
     def test_modified_review_and_self_review_fail_closed(self):
         record = json.loads(self.review.read_text())

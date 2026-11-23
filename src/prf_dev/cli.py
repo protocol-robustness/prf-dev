@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import re
 
-from prf_dev.integration import IntegrationError, JJRepository, audit_workspaces as integration_audit_workspaces, preflight as integration_preflight, promote as integration_promote, verify as integration_verify, trigger as integration_trigger, sync_main as integration_sync_main
+from prf_dev.integration import IntegrationError, JJRepository, audit_workspaces as integration_audit_workspaces, check_staging_stability as integration_check_staging_stability, staging_stability_snapshot as integration_staging_stability_snapshot, preflight as integration_preflight, promote as integration_promote, verify as integration_verify, trigger as integration_trigger, sync_main as integration_sync_main
 from prf_dev.routine import RoutineError, submission as routine_submission, review as routine_review, staging as routine_staging, verify as routine_verify
 from prf_dev.agent_auth import AgentAuthError, issue_challenge as issue_agent_challenge, verify_response as verify_agent_response
 import shutil
@@ -1180,7 +1180,29 @@ def _emit_integration_report(value: dict, output: str | None = None, repo_path: 
         except OSError as exc:
             raise PrfDevError(f"cannot write integration report: {exc}") from exc
     print(serialized, end="")
-    return 0 if value.get("status") in {"ready", "promoted", "verified", "clear"} else 2
+    return 0 if value.get("status") in {"ready", "promoted", "verified", "clear", "stable", "observed"} else 2
+
+
+def cmd_integration_stability_snapshot(args: argparse.Namespace) -> int:
+    staging_refs = tuple(args.staging_refs) if args.staging_refs else ("agent-c-staging", "symphony-staging")
+    output = Path(args.output).expanduser().resolve()
+    if output.exists():
+        raise PrfDevError("stability snapshot output already exists; preserve the existing evidence")
+    result = integration_staging_stability_snapshot(JJRepository(args.repo), staging_refs=staging_refs)
+    return _emit_integration_report(result, args.output, args.repo)
+
+
+def cmd_integration_stability_check(args: argparse.Namespace) -> int:
+    output = Path(args.output).expanduser().resolve()
+    snapshot = Path(args.snapshot).expanduser().resolve()
+    if output.exists():
+        raise PrfDevError("stability report output already exists; preserve the existing evidence")
+    if output == snapshot:
+        raise PrfDevError("stability report must not overwrite its source snapshot")
+    result = integration_check_staging_stability(
+        JJRepository(args.repo), args.snapshot, min_stable_seconds=args.min_stable_seconds
+    )
+    return _emit_integration_report(result, args.output, args.repo)
 
 
 def cmd_integration_preflight(args: argparse.Namespace) -> int:
@@ -1188,7 +1210,8 @@ def cmd_integration_preflight(args: argparse.Namespace) -> int:
     staging_refs = tuple(args.staging_refs) if args.staging_refs else ("agent-c-staging", "symphony-staging")
     result = integration_preflight(repo, args.source_ref, args.target_ref, args.admission_record,
                                    staging_refs=staging_refs, main_ref=args.main_ref,
-                                   allow_main_recovery=args.main_recovery)
+                                   allow_main_recovery=args.main_recovery,
+                                   stability_report=args.stability_report, require_stability=True)
     return _emit_integration_report(result, args.output, args.repo)
 
 
@@ -1249,7 +1272,8 @@ def cmd_integration_trigger(args: argparse.Namespace) -> int:
             response_file=Path(args.agent_auth_response), ref=args.source_ref, target_ref=args.target_ref)
     result = integration_trigger(repo, args.source_ref, args.target_ref,
                                  args.review_decision, args.staging_receipt, args.issue,
-                                 args.reviewer, args.records_dir, authorize_promoter=authorize_promoter)
+                                 args.reviewer, args.records_dir, authorize_promoter=authorize_promoter,
+                                 stability_report=args.stability_report)
     serialized = json.dumps(result, indent=2, sort_keys=True)
     print(serialized)
     return 0 if result.get("status") in {"promoted", "already-promoted"} else 2
@@ -1397,6 +1421,8 @@ def build_parser() -> argparse.ArgumentParser:
     preflight.add_argument("--staging-refs", nargs="+",
                            help="staging streams covered by the workspace-lineage audit (default: agent-c-staging symphony-staging)")
     preflight.add_argument("--admission-record", required=True, help="review/staging/validation evidence JSON")
+    preflight.add_argument("--stability-report", required=True,
+                           help="successful fresh quiet-window report for all staging refs")
     preflight.add_argument("--output", help="write the deterministic report outside the repository")
     preflight.set_defaults(func=cmd_integration_preflight)
     audit = integration_sub.add_parser("audit-workspaces", help="find committed agent changes not in staging or integration")
@@ -1407,6 +1433,21 @@ def build_parser() -> argparse.ArgumentParser:
     audit.add_argument("--integration-ref", default="integration")
     audit.add_argument("--output", help="write the deterministic report outside the repository")
     audit.set_defaults(func=cmd_integration_audit_workspaces)
+    stability = integration_sub.add_parser("stability", help="check whether protected staging tips stayed unchanged over a review window")
+    stability_sub = stability.add_subparsers(dest="stability_command", required=True)
+    stability_snapshot = stability_sub.add_parser("snapshot", help="record current staging bookmark commits and trees before review")
+    stability_snapshot.add_argument("--repo", required=True, help="PRF JJ workspace path")
+    stability_snapshot.add_argument("--staging-refs", nargs="+",
+                                    help="staging refs to observe (default: agent-c-staging symphony-staging)")
+    stability_snapshot.add_argument("--output", required=True, help="new snapshot path outside the repository")
+    stability_snapshot.set_defaults(func=cmd_integration_stability_snapshot)
+    stability_check = stability_sub.add_parser("check", help="verify staging refs still match a prior snapshot after a quiet interval")
+    stability_check.add_argument("--repo", required=True, help="PRF JJ workspace path")
+    stability_check.add_argument("--snapshot", required=True, help="snapshot captured before review and qualification")
+    stability_check.add_argument("--min-stable-seconds", type=int, default=600,
+                                 help="minimum unchanged interval (default: 600 seconds)")
+    stability_check.add_argument("--output", required=True, help="stability report path outside the repository")
+    stability_check.set_defaults(func=cmd_integration_stability_check)
     promote_cmd = integration_sub.add_parser("promote", help="fast-forward integration to a qualified staging candidate")
     promote_cmd.add_argument("--repo", required=True)
     promote_cmd.add_argument("--preflight-report", required=True)
@@ -1448,6 +1489,8 @@ def build_parser() -> argparse.ArgumentParser:
     trigger_cmd.add_argument("--issue", required=True)
     trigger_cmd.add_argument("--reviewer", required=True)
     trigger_cmd.add_argument("--records-dir", required=True, help="auditable records directory outside the checkout")
+    trigger_cmd.add_argument("--stability-report", required=True,
+                             help="successful fresh quiet-window report for all staging refs")
     trigger_cmd.add_argument("--repository-id", required=True)
     trigger_cmd.add_argument("--agent-trust-policy", required=True, help="independently managed age-recipient policy")
     trigger_cmd.add_argument("--agent-auth-state", required=True, help="controller-only one-use challenge state")

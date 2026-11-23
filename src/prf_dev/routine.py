@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 from typing import Any
@@ -238,8 +239,109 @@ def _verify_execution_receipts(receipts: Any, tree: str, base: Path) -> None:
             path = base / path
         if path.is_symlink() or not path.is_file():
             raise RoutineError(f"qualification execution artifact is missing or unsafe: {path}")
-        if hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
+        artifact_bytes = path.read_bytes()
+        if hashlib.sha256(artifact_bytes).hexdigest() != item["sha256"]:
             raise RoutineError(f"qualification execution artifact digest mismatch: {path}")
+        try:
+            artifact = json.loads(artifact_bytes)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RoutineError(f"qualification execution artifact is not structured command evidence: {path}") from exc
+        argv = artifact.get("argv") if isinstance(artifact, dict) else None
+        runner = artifact.get("runner_argv") if isinstance(artifact, dict) else None
+        masked_keys = artifact.get("masked_signer_keys") if isinstance(artifact, dict) else None
+        cwd = artifact.get("cwd") if isinstance(artifact, dict) else None
+
+        def has_sequence(values: list[str], expected: list[str]) -> bool:
+            return any(values[index:index + len(expected)] == expected
+                       for index in range(len(values) - len(expected) + 1))
+
+        def isolated_runner_valid() -> bool:
+            if (not isinstance(runner, list) or not runner
+                    or not all(isinstance(part, str) and part for part in runner)
+                    or Path(runner[0]).name != "bwrap" or not Path(runner[0]).is_absolute()
+                    or not isinstance(cwd, str) or not Path(cwd).is_absolute()
+                    or not isinstance(argv, list) or not argv
+                    or not all(isinstance(part, str) and part for part in argv)
+                    or not isinstance(masked_keys, list) or len(masked_keys) != 3
+                    or not all(isinstance(key, str) and Path(key).is_absolute() for key in masked_keys)
+                    or len(set(masked_keys)) != 3):
+                return False
+            prefix = [
+                "--die-with-parent", "--unshare-user", "--unshare-pid", "--unshare-net",
+                "--cap-drop", "ALL", "--ro-bind", "/", "/", "--proc", "/proc",
+                "--dev", "/dev", "--tmpfs", "/run", "--tmpfs", "/tmp",
+            ]
+            if runner[1:1 + len(prefix)] != prefix:
+                return False
+            if "--" not in runner:
+                return False
+            separator = runner.index("--")
+            if runner[separator + 1:] != argv:
+                return False
+
+            tail = runner[1 + len(prefix):separator]
+            masked_paths: set[str] = set()
+            binds = chdirs = 0
+            index = 0
+            while index < len(tail):
+                option = tail[index]
+                if option == "--dir" and index + 1 < len(tail):
+                    path = Path(tail[index + 1])
+                    if not path.is_absolute() or Path("/tmp") not in path.parents:
+                        return False
+                    index += 2
+                elif option == "--tmpfs" and index + 1 < len(tail):
+                    path = Path(tail[index + 1])
+                    if not path.is_absolute() or not (
+                        Path("/home") in path.parents or Path("/tmp") in path.parents
+                    ):
+                        return False
+                    index += 2
+                elif option == "--bind" and index + 2 < len(tail):
+                    if tail[index + 1:index + 3] != [cwd, cwd]:
+                        return False
+                    binds += 1
+                    index += 3
+                elif option == "--chdir" and index + 1 < len(tail):
+                    if tail[index + 1] != cwd:
+                        return False
+                    chdirs += 1
+                    index += 2
+                elif option == "--ro-bind" and index + 2 < len(tail):
+                    source, destination = tail[index + 1:index + 3]
+                    if source != "/dev/null" or not Path(destination).is_absolute():
+                        return False
+                    masked_paths.add(destination)
+                    index += 3
+                else:
+                    return False
+            return (binds == 1 and chdirs == 1
+                    and all(key in masked_paths for key in masked_keys))
+
+        isolated_runner = isolated_runner_valid()
+        if (not isinstance(artifact, dict)
+                or artifact.get("schema") != "symphony.command-execution.v1"
+                or not isinstance(argv, list) or not argv
+                or not all(isinstance(part, str) and part for part in argv)
+                or artifact.get("command") != item["command"]
+                or artifact.get("command") != shlex.join(argv)
+                or not isinstance(cwd, str)
+                or not Path(cwd).is_absolute()
+                or not isolated_runner
+                or isinstance(artifact.get("exit_code"), bool)
+                or artifact.get("exit_code") != 0
+                or artifact.get("candidate_tree_before") != tree
+                or artifact.get("candidate_tree_after") != tree
+                or not isinstance(artifact.get("started_at_unix_ns"), int)
+                or isinstance(artifact.get("started_at_unix_ns"), bool)
+                or not isinstance(artifact.get("finished_at_unix_ns"), int)
+                or isinstance(artifact.get("finished_at_unix_ns"), bool)
+                or artifact["started_at_unix_ns"] < 0
+                or artifact["finished_at_unix_ns"] < artifact["started_at_unix_ns"]
+                or not isinstance(artifact.get("output"), str)):
+            raise RoutineError(
+                f"qualification execution artifact does not record a successful isolated command on the exact candidate tree: {path}"
+            )
 
 
 def verify(repo: JJRepository, submission_path: Path, review_path: Path, staging_path: Path, *, trust_path: Path,

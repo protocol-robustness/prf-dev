@@ -42,6 +42,35 @@ It does not scan uncommitted files, deleted/unregistered workspaces, or prove th
 behaviorally enabled. A legitimate rebase can replace a commit ID; review such cases as rewritten
 lineage instead of treating the old ID as a byte-for-byte landed commit.
 
+For a stability inspection, take a staging snapshot before exact-tree review and qualification,
+then check it after those activities and before preflight. The check requires the selected staging
+bookmark commits and trees to match and to have remained unchanged for at least 600 seconds by
+default. Retain both JSON reports with the candidate handoff. This is an operational quiet-window
+check, not a lock: it compares endpoint snapshots, so a ref moved and restored between observations
+is not detected. Its timestamp uses the local machine clock and is not a trusted timestamp. It also
+does not inspect uncommitted filesystem edits; keep staging writers drained and disposition dirty
+workspaces separately. Preflight's staging snapshot and promotion recheck remain the final race
+check.
+
+```sh
+prf-dev integration stability snapshot \
+  --repo /path/to/prf-jj-workspace \
+  --staging-refs agent-c-staging symphony-staging \
+  --output /path/to/stability-start.json
+
+# After review and qualification, with at least ten minutes elapsed:
+prf-dev integration stability check \
+  --repo /path/to/prf-jj-workspace \
+  --snapshot /path/to/stability-start.json \
+  --min-stable-seconds 600 \
+  --output /path/to/stability-check.json
+```
+
+The stability check exits nonzero if a ref is missing, the snapshot is malformed or belongs to a
+different repository, a staging tip/tree changed, or the quiet interval is too short. A successful
+check is supporting process evidence; it does not replace review, qualification, staging admission,
+workspace-lineage audit, or preflight.
+
 ```sh
 prf-dev integration preflight \
   --repo /path/to/prf-jj-workspace \
@@ -49,10 +78,11 @@ prf-dev integration preflight \
   --target-ref integration \
   --staging-refs agent-c-staging symphony-staging \
   --admission-record /path/to/integration-admission.json \
+  --stability-report /path/to/stability-check.json \
   --output /path/to/preflight.json
 ```
 
-Preflight uses JJ with `--ignore-working-copy`, fetches the exact remote-tracking bookmark named by `--main-ref` (default `main@origin`), reports exact commit and Git tree IDs, requires published `main` to be an ancestor of the current integration target, explicitly checks that integration is a member of `ancestors(staging)`, enumerates the ordered included range, inspects each commit against every parent, rejects conflicted commits, and checks admission/review/test evidence. A missing remote, failed fetch, missing/ambiguous main ref, or divergence fails closed. Fetch may advance the local remote-tracking bookmark; preflight does not move protected local bookmarks or run code. A report with `status: blocked` exits nonzero. Promotion repeats the fetch and checks against fresh refs under the existing promotion lock, so an old report cannot admit a candidate after main moves.
+Preflight requires a successful stability report for every selected staging ref, checks the report digest and freshness, and compares its recorded commits/trees with the current refs. It also uses JJ with `--ignore-working-copy`, fetches the exact remote-tracking bookmark named by `--main-ref` (default `main@origin`), reports exact commit and Git tree IDs, requires published `main` to be an ancestor of the current integration target, explicitly checks that integration is a member of `ancestors(staging)`, enumerates the ordered included range, inspects each commit against every parent, rejects conflicted commits, and checks admission/review/test evidence. A missing remote, failed fetch, missing/ambiguous main ref, changed/stale stability report, or divergence fails closed. Fetch may advance the local remote-tracking bookmark; preflight does not move protected local bookmarks or run code. A report with `status: blocked` exits nonzero. Promotion repeats the fetch, stability-report checks, and all other checks against fresh refs under the existing promotion lock, so an old report cannot admit a candidate after main or staging moves.
 
 Promotion verifies the report's independently supplied SHA-256, reacquires the current refs and admission evidence under a repository-scoped lock, and rejects any changed input before a conditional `jj bookmark move --from <expected-target> --to <source>`. It repeats the workspace-lineage audit with the same `--staging-refs` supplied to preflight; the CLI defaults to both `agent-c-staging` and `symphony-staging`. It writes an exclusive in-progress promotion record before changing the ref and completes that record only after verifying the resulting commit/tree and JJ operation ID. Qualification test entries require digest-bound execution evidence; command names alone are not evidence. The trigger blocks unless its staging receipt supplies those execution receipts. It does not squash, rebase, clean workspaces, or push.
 
@@ -82,6 +112,7 @@ prf-dev integration preflight \
   --main-recovery \
   --staging-refs agent-c-staging symphony-staging \
   --admission-record /path/to/recovery-admission.json \
+  --stability-report /path/to/recovery-stability-check.json \
   --output /path/to/recovery-preflight.json
 
 prf-dev integration promote \
@@ -188,6 +219,7 @@ prf-dev integration trigger \
   --reviewer reviewer-identity \
   --records-dir /path/to/staging-integrations/integration \
   --repository-id protocol-robustness-framework \
+  --stability-report /path/to/stability-check.json \
   --agent-trust-policy /path/to/interactive-agent-policy.v1.json \
   --agent-auth-state /path/to/controller-private/agent-c-staging.challenge-state.json \
   --agent-auth-response /path/to/workspace/.agent-auth/response.json

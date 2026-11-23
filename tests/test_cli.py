@@ -79,18 +79,23 @@ class PublicationAndSchemaTests(unittest.TestCase):
         self.assertEqual("audit-workspaces", audit.integration_command)
         self.assertIs(audit.func, cli.cmd_integration_audit_workspaces)
         args = cli.build_parser().parse_args(["integration", "preflight", "--repo", "/tmp/repo",
-                                              "--admission-record", "/tmp/admission.json"])
+                                              "--admission-record", "/tmp/admission.json",
+                                              "--stability-report", "/tmp/stability.json"])
         self.assertEqual("integration", args.command)
         self.assertEqual("preflight", args.integration_command)
         self.assertIs(args.func, cli.cmd_integration_preflight)
         self.assertEqual("main@origin", args.main_ref)
         recovery = cli.build_parser().parse_args(["integration", "preflight", "--repo", "/tmp/repo",
-            "--admission-record", "/tmp/admission.json", "--main-recovery"])
+            "--admission-record", "/tmp/admission.json", "--main-recovery",
+            "--stability-report", "/tmp/stability.json"])
         self.assertTrue(recovery.main_recovery)
         promote = cli.build_parser().parse_args(["integration", "promote", "--repo", "/tmp/repo",
             "--preflight-report", "/tmp/report.json", "--preflight-sha256", "0"*64,
             "--admission-record", "/tmp/admission.json", "--record", "/tmp/promotion.json",
-            "--staging-refs", "agent-c-staging", "symphony-staging"])
+            "--staging-refs", "agent-c-staging", "symphony-staging",
+            "--repository-id", "prf", "--agent-trust-policy", "/tmp/policy.json",
+            "--agent-auth-state", "/tmp/challenge-state.json",
+            "--agent-auth-response", "/tmp/challenge-response.json"])
         self.assertIs(promote.func, cli.cmd_integration_promote)
         self.assertEqual(["agent-c-staging", "symphony-staging"], promote.staging_refs)
         verify = cli.build_parser().parse_args(["integration", "verify", "--repo", "/tmp/repo",
@@ -101,7 +106,10 @@ class PublicationAndSchemaTests(unittest.TestCase):
         self.assertIs(sync.func, cli.cmd_integration_sync_main)
         trigger = cli.build_parser().parse_args(["integration", "trigger", "--repo", "/tmp/repo",
             "--review-decision", "/tmp/review.json", "--staging-receipt", "/tmp/stage.json",
-            "--issue", "PRO-94", "--reviewer", "reviewer-1", "--records-dir", "/tmp/records"])
+            "--issue", "PRO-94", "--reviewer", "reviewer-1", "--records-dir", "/tmp/records",
+            "--stability-report", "/tmp/stability.json", "--repository-id", "prf",
+            "--agent-trust-policy", "/tmp/policy.json", "--agent-auth-state", "/tmp/challenge-state.json",
+            "--agent-auth-response", "/tmp/challenge-response.json"])
         self.assertIs(trigger.func, cli.cmd_integration_trigger)
 
     def test_routine_attestation_exposes_submit_review_stage_and_verify(self):
