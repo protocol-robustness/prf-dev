@@ -73,6 +73,12 @@ and an independently supplied trust-policy root. Full independent review and
 the explicit signature disposition also remain outstanding. No PRF-EVM ref
 was updated, and no `agent-c-staging` push or merge was performed.
 
+On 2026-11-23 the user instructed proceeding with the repair and explicitly
+prohibited any `agent-c-staging` push or merge. This records owner intent, but
+does not replace the required signed authorization or identify whether the
+invalidated `gpgsig` is to be re-signed or stripped. No history rewrite has
+been executed.
+
 ## Local evidence archive
 
 The raw materials from the `agent-d` PRF workspace were moved intact to:
