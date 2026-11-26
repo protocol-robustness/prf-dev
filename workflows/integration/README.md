@@ -20,8 +20,11 @@ against interactive `agent-c-staging`, automated `symphony-staging`, and `integr
 staged and awaiting promotion; a commit absent from staging is outstanding agent work and must
 be included in a reviewed staging candidate or explicitly retained as work in progress. Do not
 silently discard an `attention` report. Retain the report with the staging/integration handoff.
-An `attention` exit status means at least one exact commit ID is missing from both staging refs and integration;
-it does not decide whether that work is ready to land. Integration preflight embeds the same
+An `attention` exit status means at least one exact, non-empty commit ID reachable from a matching
+workspace is not yet in integration. Entries identify whether each commit is present on a staging
+ref: staged commits are awaiting integration admission, while commits absent from every staging ref
+remain agent work in progress. Commits already in integration are omitted even if they are no longer
+on a staging tip. The audit does not decide whether reported work is ready to land. Integration preflight embeds the same
 inventory in its report, and the preflight digest binds that inventory so promote rechecks it.
 The audit uses both protected staging bookmarks and `integration`, even when
 preflight's source is an immutable candidate commit ID.

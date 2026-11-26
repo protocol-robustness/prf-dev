@@ -592,6 +592,14 @@ class WorkspaceLineageAuditTests(unittest.TestCase):
         self.assertEqual("clear", report["status"])
         self.assertEqual([], report["workspaces"])
 
+    def test_ignores_agent_commit_already_in_integration_but_not_staging(self):
+        commit = self.commit_agent_change("feature.txt", "agent feature\n")
+        run(["jj", "--ignore-working-copy", "-R", str(self.repo_path), "bookmark", "set",
+             "integration", "-r", commit])
+        report = integration.audit_workspaces(self.repo)
+        self.assertEqual("clear", report["status"])
+        self.assertEqual([], report["workspaces"])
+
     def test_ignores_non_agent_workspaces(self):
         other_path = self.root / "review-workspace"
         base = self.repo.resolve("integration")

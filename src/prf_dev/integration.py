@@ -513,8 +513,12 @@ def audit_workspaces(repo: JJRepository, staging_ref: str = "agent-c-staging",
                           for commit in staging_commits.values()]
         missing_staging = set.intersection(*missing_by_ref)
         missing_integration = set(repo.commits_outside(workspace["commit"], integration))
+        # A workspace commit already contained in integration is complete for
+        # this audit, even if it is no longer an ancestor of a staging tip.
+        # Report only commits still absent from integration, then annotate
+        # whether they are staged or remain outstanding agent work.
         commits = []
-        for commit in sorted(missing_staging | missing_integration):
+        for commit in sorted(missing_integration):
             if commit not in commit_cache:
                 commit_cache[commit] = repo.workspace_commit(commit)
             details = commit_cache[commit]
