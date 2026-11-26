@@ -88,7 +88,7 @@ Promotion verifies the report's independently supplied SHA-256, reacquires the c
 
 Preflight records an explicit `staging_stream_snapshot` containing the exact commit for each selected staging ref. This snapshot is covered by the preflight digest. Promotion reruns preflight under the promotion lock and requires the new report digest to match; if either staging tip moves after candidate assembly, promotion fails and the candidate must be requalified and reviewed against the new tips. Keep staging writers drained during candidate review and qualification; the snapshot is a fail-closed race check, not a replacement for the single-writer policy.
 
-After `prf-dev integration verify` succeeds, refresh the integration workspace working copy from the promoted bookmark. Protected bookmark moves do not automatically move every workspace's working-copy commit: after a queue landing, the `agent-c-staging` workspace may still be at its previous `@`; after Symphony staging qualification, the `symphony-staging` workspace may still be at its previous `@`; after integration promotion, the `integration` workspace may still be at its previous `@`. This does not mean the bookmark move failed.
+After `prf-dev integration verify` succeeds, refresh the integration workspace working copy from the promoted bookmark. Protected bookmark moves do not automatically move every workspace's working-copy commit: after a queue landing, the `agent-c-staging` workspace may still be at its previous `@`; after Symphony staging qualification, the `symphony-staging` workspace may still be at its previous `@`; after integration promotion, the `integration` workspace may still be at its previous `@`. This does not mean the bookmark move failed. A stale workspace may not be reused for further work until its state is reconciled. Inspect `jj status`, compare `@` with the relevant bookmark, and identify unique commits on both sides. If dirty or if unique commits remain undispositioned, preserve and verify the full working diff, commit ancestry, and unique evidence before switching or creating a new working-copy change; record the preservation location and final workspace state in the handoff. Do not reset or discard them. Only after disposition, if clean and stale, move the workspace to the appropriate current bookmark and verify it is clean and current before reuse. This is a workspace-reuse gate, not a requirement to merge `integration` into either protected staging ref.
 
 ## Main publication and synchronization
 
@@ -134,7 +134,7 @@ prf-dev integration verify \
 
 The invariant is: before an integration candidate is admitted, `main@origin` is an ancestor of `integration`; after publishing an accepted integration candidate to main, the fetched main history is synchronized into integration before another candidate is admitted. Routine candidates still proceed autonomously when objective preflight, qualification, and independent review pass; no additional human approval is introduced by synchronization.
 
-In the corresponding workspace, inspect `jj status` and compare `@` with the bookmark. If the working copy is clean and stale, run `jj edit agent-c-staging` in the staging workspace or `jj edit integration` in the integration workspace. `jj edit` changes that workspace's checkout only; it does not move the bookmark or push anything. If `jj status` shows changes, stop and preserve or resolve them before switching. Recheck with `jj status` and `jj log -r "@ | agent-c-staging"` or `jj log -r "@ | integration"`; the working-copy and bookmark labels should identify the same commit. From the integration workspace, then run `jj new agent-c-staging` if a new empty working-copy change is needed for subsequent integration work. The promotion bookmark and verification record remain pinned to the promoted commit.
+In the corresponding workspace, inspect `jj status`, compare `@` with the bookmark, and identify unique commits on both sides. If the working copy is clean, stale, and has no undispositioned commits, run `jj edit agent-c-staging` in the staging workspace or `jj edit integration` in the integration workspace. `jj edit` changes that workspace's checkout only; it does not move the bookmark or push anything. If `jj status` shows changes or unique commits remain undispositioned, stop and preserve or resolve them before switching. The workspace is not eligible for reuse until that preservation is verified and the checkout is clean and current. Recheck with `jj status` and `jj log -r "@ | agent-c-staging"` or `jj log -r "@ | integration"`; the working-copy and bookmark labels should identify the same commit. From the integration workspace, then run `jj new agent-c-staging` if a new empty working-copy change is needed for subsequent integration work. The promotion bookmark and verification record remain pinned to the promoted commit.
 
 ```sh
 prf-dev integration promote \
@@ -166,15 +166,21 @@ writers are isolated: neither workflow may advance the other's bookmark. The wor
 a commit as staged when it is reachable from either ref. Do not point JJQ at `symphony-staging` or
 configure Symphony to write `agent-c-staging`.
 
-Integration must assemble the selected tips with the current `integration` target in an isolated
-candidate workspace, for example `jj new integration agent-c-staging symphony-staging` in that
-temporary workspace. The assembled candidate must descend from `integration` and include the
-selected changes from both streams. Review and validate the exact assembled tree and ordered range;
-green per-lane staging checks do not prove the cross-lane combination is compatible. Aggregate review
-and staging admission artifacts must identify that assembled candidate, target, issue set, and
-digest-bound validation evidence. Current Symphony issue decisions and per-batch staging receipts do
-not automatically produce the aggregate integration artifacts. Do not promote until that evidence
-has been prepared and preflight is ready.
+Integration assembles an explicit issue-selected set of staged changes with the current
+`integration` target in an isolated candidate workspace. Do not make both full lane tips parents by
+default: that imports every ancestor in those lanes, including unrelated or still-open issue work.
+First map the proposed range to issues and commits, record include/hold/exclude dispositions and
+dependencies, then replay only the selected changes onto current `integration`. Keep the protected
+staging bookmarks unchanged. A candidate must descend from `integration`; its exact ordered range
+must contain only the selected changes and their required dependencies. The current `agent-c-staging`
+and `symphony-staging` commits are still captured in the stability/preflight snapshot, even when the
+candidate intentionally selects fewer changes from either stream. Review and validate the exact
+assembled tree and ordered range; green per-lane staging checks do not prove the cross-lane combination
+is compatible. Aggregate review and staging admission artifacts must identify the selected issue set,
+commit mapping, include/hold/exclude decisions, target, and digest-bound validation evidence. Current
+Symphony issue decisions and per-batch staging receipts do not automatically produce these aggregate
+integration artifacts. Do not promote until the selection and evidence are complete and preflight is
+ready.
 
 ## Relationship to staging admission
 
@@ -196,7 +202,7 @@ Select one or more issue identifiers explicitly; the command does not batch the 
 
 Keep each staging ref as one integrated lineage. In the Symphony qualification path, candidates combine with current `symphony-staging` in an isolated workspace, and only that bookmark advances after full validation. Interactive JJQ work keeps `agent-c-staging` as its trunk with `merge` landing. Each writer serializes its own landings. Neither workflow may update the other's bookmark.
 
-After both streams are staged, an operator selects and assembles the `agent-c-staging` and `symphony-staging` tips with current `integration` in an isolated candidate workspace; do not move `integration` while composing or reviewing. The candidate must descend from `integration` and include the selected changes from both streams. Run full validation against the exact assembled tree and ordered range; green per-lane staging checks do not prove the cross-lane combination is compatible. Prepare an aggregate `prf-dev.staging-admission.v1` record with digest-bound execution evidence, then route a distinct Linear integration-review issue to Symphony. Its host hook combines that qualification with the independent review, runs preflight, conditionally moves local `integration`, verifies the promotion receipt, and marks the integration-review issue Done. Missing, stale, failed, or changed evidence blocks the move. Publishing `main` remains separate and authorized independently.
+After both streams are staged, an operator selects issue-scoped changes from `agent-c-staging` and `symphony-staging` and assembles only those changes with current `integration` in an isolated candidate workspace; do not move `integration` while composing or reviewing. Do not merge both full tips unless every included ancestor has an explicit disposition. The candidate must descend from `integration` and include the selected changes and required dependencies from the streams. Run full validation against the exact assembled tree and ordered range; green per-lane staging checks do not prove the cross-lane combination is compatible. Prepare an aggregate `prf-dev.staging-admission.v1` record with the issue-to-commit selection matrix and digest-bound execution evidence, then route a distinct Linear integration-review issue to Symphony. Its host hook combines that qualification with the independent review, runs preflight, conditionally moves local `integration`, verifies the promotion receipt, and marks the integration-review issue Done. Missing, stale, failed, or changed evidence blocks the move. Publishing `main` remains separate and authorized independently.
 
 `prf-dev integration trigger` remains a narrow one-issue, one-shot fast-forward command, not the general batch integration workflow. Its review input must be an independently prepared `prf-dev.integration-review.v1` record and its staging input must be an independently prepared `prf-dev.staging-admission.v1` record. Both must name exactly the requested issue and bind the same source/target commits, trees, and complete ordered range; the staging record also carries digest-bound execution receipts. The trigger only wraps and hashes these supplied records in the admission record. It never creates or upgrades review or staging approval documents. Legacy per-issue decision and staging receipt files are insufficient and block. Accumulated or multi-issue staging requires a separately prepared aggregate review/admission through the v2 contract. The trigger does not implement the established `jj new agent-c-staging` operation and does not push `main`.
 
