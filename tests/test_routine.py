@@ -53,18 +53,23 @@ class RoutineAttestationTests(unittest.TestCase):
         self.stage = self.root / "stage.json"
         self.execution_log = self.root / "qualification.json"
         candidate_tree = self.repo.tree(self.candidate)
-        argv = ["python", "fixture", "qualification"]
+        argv = ["/run/symphony-tools/command", "fixture", "qualification"]
+        executable = shutil.which("/usr/bin/true") or "/usr/bin/true"
         self.execution_log.write_text(json.dumps({
             "schema": "symphony.command-execution.v1",
+            "configured_argv": ["true", "fixture", "qualification"],
             "argv": argv,
             "runner_argv": [
                 shutil.which("bwrap") or "/usr/bin/bwrap", "--die-with-parent", "--unshare-user",
                 "--unshare-pid", "--unshare-net", "--cap-drop", "ALL", "--ro-bind", "/", "/", "--proc", "/proc",
-                "--dev", "/dev", "--tmpfs", "/run", "--tmpfs", "/tmp", "--bind",
-                str(self.repo_path), str(self.repo_path), "--chdir", str(self.repo_path),
+                "--dev", "/dev", "--tmpfs", "/run", "--tmpfs", "/tmp", "--tmpfs", "/home",
+                "--dir", "/run/symphony-tools", "--ro-bind", executable,
+                "/run/symphony-tools/command", "--dir", "/workspace", "--bind",
+                str(self.repo_path), "/workspace", "--chdir", "/workspace",
                 *sum((["--ro-bind", "/dev/null", str(key)] for key in self.keys.values()), []),
                 "--", *argv,
             ],
+            "executable": executable,
             "masked_signer_keys": [str(key.resolve()) for key in self.keys.values()],
             "command": shlex.join(argv),
             "cwd": str(self.repo_path),
@@ -75,7 +80,7 @@ class RoutineAttestationTests(unittest.TestCase):
             "exit_code": 0,
             "output": "fixture command passed against candidate tree\n",
         }))
-        self.execution_receipts = [{"command": "python fixture qualification", "status": "passed",
+        self.execution_receipts = [{"command": shlex.join(argv), "status": "passed",
             "tree": candidate_tree, "ref": str(self.execution_log),
             "sha256": hashlib.sha256(self.execution_log.read_bytes()).hexdigest()}]
         routine.submission(self.repo, repository_id="fixture", issue="PRO-106", base_ref="test-base",
@@ -157,6 +162,37 @@ class RoutineAttestationTests(unittest.TestCase):
                 staging_base_ref="test-base", staged_ref="staging", principal="stager",
                 key=self.keys["stager"], execution_receipts=receipts, trust_path=self.policy,
                 output=self.root / "rejected-isolation-stage.json")
+
+    def test_staging_admission_requires_receipts_for_candidate_and_combined_result_trees(self):
+        (self.repo_path / "combined-only.txt").write_text("combined staging tree\n")
+        run(["jj", "-R", str(self.repo_path), "new"])
+        staged = self.repo.resolve("@")
+        run(["jj", "--ignore-working-copy", "-R", str(self.repo_path), "bookmark", "set",
+             "--revision", staged, "staging"])
+        staging_tree = self.repo.tree(staged)
+        staging_artifact = self.root / "combined-qualification.json"
+        artifact = json.loads(self.execution_log.read_text())
+        artifact["candidate_tree_before"] = staging_tree
+        artifact["candidate_tree_after"] = staging_tree
+        staging_artifact.write_text(json.dumps(artifact))
+        staging_receipt = {"command": artifact["command"], "status": "passed", "tree": staging_tree,
+                           "ref": str(staging_artifact),
+                           "sha256": hashlib.sha256(staging_artifact.read_bytes()).hexdigest()}
+        incomplete = [dict(self.execution_receipts[0])]
+        with self.assertRaisesRegex(routine.RoutineError, "must cover both"):
+            routine.staging(self.repo, self.submission, self.review, staging_base_ref="test-base",
+                staged_ref="staging", principal="stager", key=self.keys["stager"],
+                execution_receipts=incomplete, trust_path=self.policy,
+                output=self.root / "missing-combined-receipt.json")
+
+        complete = [dict(self.execution_receipts[0]), staging_receipt]
+        result = self.root / "combined-stage.json"
+        routine.staging(self.repo, self.submission, self.review, staging_base_ref="test-base",
+            staged_ref="staging", principal="stager", key=self.keys["stager"],
+            execution_receipts=complete, trust_path=self.policy, output=result)
+        self.assertEqual("verified", routine.verify(self.repo, self.submission, self.review, result,
+            trust_path=self.policy, repository_id="fixture", issue="PRO-106",
+            source_ref="candidate", target_ref="staging")["status"])
 
     def test_modified_review_and_self_review_fail_closed(self):
         record = json.loads(self.review.read_text())

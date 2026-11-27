@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://protocol-robustness.github.io/prf-dev/schemas/integration-epoch.v1",
+  "title": "PRF cross-lane integration epoch summary",
+  "description": "Immutable summary linking exact selected lane snapshots and assembled candidate to an existing verified integration promotion.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "status", "integration_base_commit", "selected_candidates", "lane_snapshots", "assembly", "promotion", "fleet_sync", "claim_boundary"],
+  "properties": {
+    "schema": {"const": "prf-dev.integration-epoch.v1"},
+    "status": {"const": "integrated"},
+    "integration_base_commit": {"$ref": "#/$defs/git_id"},
+    "selected_candidates": {"type": "array", "items": {"$ref": "#/$defs/digest"}},
+    "lane_snapshots": {"type": "object", "additionalProperties": false, "required": ["interactive", "symphony"],
+      "properties": {"interactive": {"$ref": "#/$defs/snapshot"}, "symphony": {"$ref": "#/$defs/snapshot"}}},
+    "assembly": {"type": "object", "additionalProperties": false, "required": ["ref", "sha256", "commit", "tree"],
+      "properties": {"ref": {"type": "string", "minLength": 1}, "sha256": {"$ref": "#/$defs/digest"}, "commit": {"$ref": "#/$defs/git_id"}, "tree": {"$ref": "#/$defs/git_id"}}},
+    "promotion": {"type": "object", "additionalProperties": false, "required": ["ref", "sha256", "verification"],
+      "properties": {"ref": {"type": "string", "minLength": 1}, "sha256": {"$ref": "#/$defs/digest"}, "verification": {"type": "object", "required": ["schema", "status", "result"], "properties": {"schema": {"const": "prf-dev.integration-verification.v1"}, "status": {"const": "verified"}, "result": {"type": "object"}}}}},
+    "fleet_sync": {"const": "deferred"},
+    "claim_boundary": {"type": "string", "minLength": 1}
+  },
+  "$defs": {
+    "git_id": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "snapshot": {"type": "object", "additionalProperties": false, "required": ["ref", "commit", "tree"],
+      "properties": {"ref": {"type": "string", "minLength": 1}, "commit": {"$ref": "#/$defs/git_id"}, "tree": {"$ref": "#/$defs/git_id"}}}
+  }
+}

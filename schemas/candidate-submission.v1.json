@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://protocol-robustness.github.io/prf-dev/schemas/candidate-submission.v1",
+  "title": "PRF cross-lane candidate submission",
+  "description": "Immutable coordination metadata; registration is not review, lane admission, integration qualification, or promotion authority.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "lane", "repository_id", "workspace_id", "source_commit", "source_tree",
+    "integration_base_commit", "integration_base_tree", "lane_base_commit", "lane_base_tree",
+    "dependencies", "issue_refs", "scope", "evidence_refs"
+  ],
+  "properties": {
+    "schema": {"const": "prf-dev.candidate-submission.v1"},
+    "lane": {"enum": ["interactive", "symphony"]},
+    "repository_id": {"type": "string", "minLength": 1},
+    "workspace_id": {"type": "string", "minLength": 1},
+    "source_commit": {"$ref": "#/$defs/git_id"},
+    "source_tree": {"$ref": "#/$defs/git_id"},
+    "integration_base_commit": {"$ref": "#/$defs/git_id"},
+    "integration_base_tree": {"$ref": "#/$defs/git_id"},
+    "lane_base_commit": {"$ref": "#/$defs/git_id"},
+    "lane_base_tree": {"$ref": "#/$defs/git_id"},
+    "dependencies": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/candidate_id"}},
+    "issue_refs": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+    "scope": {"type": "string", "minLength": 1},
+    "evidence_refs": {"type": "array", "items": {"type": "string", "minLength": 1}}
+  },
+  "$defs": {
+    "git_id": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "candidate_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

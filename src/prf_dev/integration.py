@@ -9,6 +9,7 @@ import re
 import subprocess
 import time
 from typing import Any, Callable
+from prf_dev.dispositions import DispositionError, verify_cycle_ledger
 
 
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
@@ -107,6 +108,73 @@ class JJRepository:
         if any(not _HEX40.fullmatch(value) for value in values) or len(values) > 1:
             raise IntegrationError("JJ returned malformed ancestry membership")
         return values == [ancestor]
+
+    def classify_ancestry(self, baseline: str, tip: str) -> str:
+        """Classify the tip relative to baseline without guessing on lookup errors."""
+        try:
+            if baseline == tip:
+                return "equal"
+            if self.is_ancestor(baseline, tip):
+                return "ahead"
+            if self.is_ancestor(tip, baseline):
+                return "behind"
+            return "diverged"
+        except Exception:
+            return "unknown"
+
+    def merge_bases(self, left: str, right: str) -> list[str]:
+        """Return maximal common ancestors; callers fail closed on ambiguous criss-cross bases."""
+        output = self.jj("log", "--no-graph", "-r",
+                         f"heads(ancestors({left}) & ancestors({right}))", "-T", 'commit_id ++ "\\n"')
+        values = output.splitlines()
+        if any(not _HEX40.fullmatch(value) for value in values) or len(values) != len(set(values)):
+            raise IntegrationError("JJ returned malformed merge-base identities")
+        return values
+
+    def parents(self, commit: str) -> list[str]:
+        output = self.jj("log", "--no-graph", "-r", commit, "-T", 'parents.map(|p| p.commit_id()).join("\\n")')
+        values = output.splitlines() if output else []
+        if any(not _HEX40.fullmatch(value) for value in values) or len(values) != len(set(values)):
+            raise IntegrationError(f"JJ returned malformed parent identities for {commit}")
+        return values
+
+    def patch_digest(self, commit: str) -> str:
+        """Hash changed paths and edit hunks without base line numbers or blob ids.
+
+        This remains stable when the same change is selectively replayed onto a
+        different base tree, unlike a full commit tree hash. For merge commits,
+        the identity is the tree delta against the first parent; cycle planning
+        still rejects merge commits in a selected replay range.
+        """
+        resolved = self.resolve(commit)
+        parents = self.parents(resolved)
+        if not parents:
+            raise IntegrationError(f"patch identity requires a commit with a parent: {resolved}")
+        # Lane ledgers must also bind non-empty merge commits that are held.
+        # A first-parent tree delta gives them an exact, deterministic identity.
+        output = self.jj("diff", "--git", "--context", "0", "--from", parents[0], "--to", resolved)
+        normalized: list[str] = []
+        for line in output.splitlines():
+            if line.startswith("index ") or line.startswith("--- ") or line.startswith("+++ "):
+                continue
+            if line.startswith("@@"):
+                normalized.append("@@")
+            elif line.startswith(("diff --git ", "new file mode ", "deleted file mode ", "old mode ",
+                                  "new mode ", "rename from ", "rename to ", "copy from ", "copy to ",
+                                  "similarity index ", "dissimilarity index ", "Binary files ",
+                                  "GIT binary patch", "literal ", "delta ")):
+                normalized.append(line)
+            elif line.startswith(("+", "-", "\\ ")):
+                normalized.append(line)
+            elif line:
+                raise IntegrationError(f"JJ returned unrecognized patch data for {resolved}: {line[:80]}")
+        return hashlib.sha256("\n".join(normalized).encode("utf-8")).hexdigest()
+
+    def is_empty(self, commit: str) -> bool:
+        value = self.jj("log", "--no-graph", "-r", commit, "-T", "empty")
+        if value not in {"true", "false"}:
+            raise IntegrationError(f"cannot determine whether commit is empty: {commit}")
+        return value == "true"
 
     def workspace_heads(self) -> list[dict[str, str]]:
         """Return exact working-copy commits for all registered workspaces."""
@@ -403,7 +471,9 @@ def preflight(repo: JJRepository, source_ref: str, target_ref: str, admission_pa
               staging_refs: tuple[str, ...] = ("agent-c-staging",),
               main_ref: str = "main@origin", allow_main_recovery: bool = False,
               stability_report: str | Path | None = None,
-              require_stability: bool = False) -> dict[str, Any]:
+              require_stability: bool = False,
+              cycle_assembly: str | Path | None = None,
+              disposition_ledger: str | Path | None = None) -> dict[str, Any]:
     blockers: list[str] = []
     admission_file = Path(admission_path).expanduser().resolve()
     workspace_audit: dict[str, Any] | None = None
@@ -444,6 +514,18 @@ def preflight(repo: JJRepository, source_ref: str, target_ref: str, admission_pa
         if not commits:
             blockers.append("source and target contain no promotable changes")
         changes = [repo.change(commit) for commit in commits]
+        cycle_evidence = None
+        is_cycle = any("PRF cycle replay source:" in change["description"] for change in changes)
+        if is_cycle and (cycle_assembly is None or disposition_ledger is None):
+            blockers.append("selective cycle candidates require exact assembly and disposition-ledger evidence")
+        elif cycle_assembly is not None or disposition_ledger is not None:
+            if cycle_assembly is None or disposition_ledger is None:
+                blockers.append("cycle assembly and disposition ledger must be supplied together")
+            else:
+                try:
+                    cycle_evidence = verify_cycle_ledger(repo, cycle_assembly, disposition_ledger, source, target)
+                except DispositionError as exc:
+                    blockers.append(str(exc))
         for change in changes:
             if change["conflicted"]:
                 blockers.append(f"included commit contains conflicts: {change['commit']}")
@@ -468,6 +550,7 @@ def preflight(repo: JJRepository, source_ref: str, target_ref: str, admission_pa
             # under the promotion lock and rejects any changed stream tip.
             "staging_stream_snapshot": workspace_audit.get("staging_refs", []),
             "stability_report": stability_evidence,
+            "cycle_evidence": cycle_evidence,
             "included_changes": changes,
             "workspace_audit": workspace_audit,
             "admission_record": {"path": str(admission_file), "sha256": _sha(admission_bytes), **summary},
@@ -479,6 +562,7 @@ def preflight(repo: JJRepository, source_ref: str, target_ref: str, admission_pa
                   "staging_refs": [],
                   "staging_stream_snapshot": [],
                   "stability_report": stability_evidence,
+                  "cycle_evidence": None,
                   "admission_record": {"path": str(admission_file), "sha256": _sha(admission_bytes)},
                   "included_changes": [], "workspace_audit": workspace_audit,
                   "blockers": blockers + [str(exc)]}
@@ -773,7 +857,9 @@ def promote(repo: JJRepository, source_ref: str, target_ref: str, admission_path
             preflight_path: str | Path, expected_preflight_sha256: str, record_path: str | Path,
             staging_refs: tuple[str, ...] = ("agent-c-staging",),
             main_ref: str | None = None, allow_main_recovery: bool = False,
-            promotion_authorization: dict[str, Any] | None = None) -> dict[str, Any]:
+            promotion_authorization: dict[str, Any] | None = None,
+            cycle_assembly: str | Path | None = None,
+            disposition_ledger: str | Path | None = None) -> dict[str, Any]:
     if promotion_authorization is not None and target_ref != "integration":
         raise IntegrationError("authenticated interactive promotion may target only integration")
     if not _HEX64.fullmatch(expected_preflight_sha256):
@@ -804,7 +890,8 @@ def promote(repo: JJRepository, source_ref: str, target_ref: str, admission_path
         fresh = preflight(repo, source_ref, target_ref, admission_path, staging_refs=staging_refs,
                           main_ref=main_ref or saved.get("main", {}).get("ref", "main@origin"),
                           allow_main_recovery=allow_main_recovery or saved.get("main_recovery", False),
-                          stability_report=stability["path"], require_stability=True)
+                          stability_report=stability["path"], require_stability=True,
+                          cycle_assembly=cycle_assembly, disposition_ledger=disposition_ledger)
         if fresh["status"] != "ready" or fresh["report_sha256"] != expected_preflight_sha256:
             raise IntegrationError("bookmarks or evidence changed since preflight; requalification required")
         record_file = Path(record_path).expanduser().resolve()

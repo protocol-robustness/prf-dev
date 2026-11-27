@@ -112,6 +112,43 @@ class PublicationAndSchemaTests(unittest.TestCase):
             "--agent-auth-response", "/tmp/challenge-response.json"])
         self.assertIs(trigger.func, cli.cmd_integration_trigger)
 
+    def test_candidate_registry_cli_is_read_only_except_explicit_register(self):
+        capture = cli.build_parser().parse_args(["candidate", "capture", "--repo", "/tmp/repo",
+            "--lane", "symphony", "--repository-id", "prf", "--workspace-id", "agent-c-1",
+            "--source-ref", "candidate", "--integration-base-ref", "integration",
+            "--lane-base-ref", "symphony-staging", "--scope", "PRO-123", "--output", "/tmp/submission.json"])
+        self.assertIs(capture.func, cli.cmd_candidate_capture)
+        register = cli.build_parser().parse_args(["candidate", "register", "--repo", "/tmp/repo",
+                                                  "--registry", "/tmp/candidates.jsonl",
+                                                  "--submission", "/tmp/candidate.json"])
+        self.assertIs(register.func, cli.cmd_candidate_register)
+        listing = cli.build_parser().parse_args(["candidate", "list", "--registry", "/tmp/candidates.jsonl"])
+        self.assertIs(listing.func, cli.cmd_candidate_list)
+        plan = cli.build_parser().parse_args(["candidate", "plan", "--registry", "/tmp/candidates.jsonl",
+                                              "--candidate-ids", "a" * 64])
+        self.assertIs(plan.func, cli.cmd_candidate_plan)
+        cycle = cli.build_parser().parse_args(["candidate", "cycle-plan", "--repo", "/tmp/repo",
+            "--registry", "/tmp/candidates.jsonl", "--ledger", "/tmp/dispositions.jsonl",
+            "--candidate-ids", "a" * 64])
+        self.assertIs(cycle.func, cli.cmd_candidate_cycle_plan)
+        assemble = cli.build_parser().parse_args(["candidate", "cycle-assemble", "--repo", "/tmp/repo",
+            "--registry", "/tmp/candidates.jsonl", "--ledger", "/tmp/dispositions.jsonl",
+            "--candidate-ids", "a" * 64,
+            "--workspace", "/tmp/cycle", "--output", "/tmp/cycle.json"])
+        self.assertIs(assemble.func, cli.cmd_candidate_cycle_assemble)
+        admit = cli.build_parser().parse_args(["candidate", "admit", "--repo", "/tmp/repo",
+            "--registry", "/tmp/candidates.jsonl", "--candidate-id", "a" * 64,
+            "--lane-ref", "agent-c-staging", "--receipt", "/tmp/staging.json"])
+        self.assertIs(admit.func, cli.cmd_candidate_admit)
+        check = cli.build_parser().parse_args(["candidate", "cycle-check", "--assembly", "/tmp/cycle.json",
+            "--output", "/tmp/cycle-checked.json"])
+        self.assertIs(check.func, cli.cmd_candidate_cycle_check)
+        cycle_record = cli.build_parser().parse_args(["candidate", "cycle-record", "--repo", "/tmp/repo",
+            "--assembly", "/tmp/assembly.json", "--promotion", "/tmp/promotion.json",
+            "--ledger", "/tmp/dispositions.jsonl",
+            "--output", "/tmp/epoch.json"])
+        self.assertIs(cycle_record.func, cli.cmd_candidate_cycle_record)
+
     def test_routine_attestation_exposes_submit_review_stage_and_verify(self):
         submit = cli.build_parser().parse_args(["routine", "submit", "--repo", "/tmp/repo",
             "--repository-id", "prf", "--issue", "PRO-123", "--base-ref", "base",

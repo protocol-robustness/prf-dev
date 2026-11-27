@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://protocol-robustness.github.io/prf-dev/schemas/candidate-admission-entry.v1",
+  "title": "PRF candidate lane admission journal entry",
+  "description": "Hash-linked record binding a registered candidate to an existing lane receipt and staging snapshot; not integration admission.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "seq", "previous_digest", "admission", "digest"],
+  "properties": {
+    "schema": {"const": "prf-dev.candidate-admission-entry.v1"},
+    "seq": {"type": "integer", "minimum": 1},
+    "previous_digest": {"$ref": "#/$defs/digest"},
+    "digest": {"$ref": "#/$defs/digest"},
+    "admission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["candidate_id", "lane", "lane_ref", "candidate_commit", "candidate_tree", "staging_commit", "staging_tree", "receipt_ref", "receipt_sha256", "receipt_schema", "verified_at", "verification_boundary"],
+      "properties": {
+        "candidate_id": {"$ref": "#/$defs/digest"},
+        "lane": {"enum": ["interactive", "symphony"]},
+        "lane_ref": {"type": "string", "minLength": 1},
+        "candidate_commit": {"$ref": "#/$defs/git_id"},
+        "candidate_tree": {"$ref": "#/$defs/git_id"},
+        "staging_commit": {"$ref": "#/$defs/git_id"},
+        "staging_tree": {"$ref": "#/$defs/git_id"},
+        "receipt_ref": {"type": "string", "minLength": 1},
+        "receipt_sha256": {"$ref": "#/$defs/digest"},
+        "receipt_schema": {"enum": ["prf-dev.routine-staging-receipt.v1", "symphony-staging-receipt.v1"]},
+        "verified_at": {"type": "integer", "minimum": 0},
+        "verification_boundary": {"type": "string", "minLength": 1}
+      }
+    }
+  },
+  "$defs": {
+    "git_id": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

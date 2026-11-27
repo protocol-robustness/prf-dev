@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://protocol-robustness.github.io/prf-dev/schemas/commit-disposition-entry.v1",
+  "title": "Digest-chained lane commit disposition",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "seq", "previous_digest", "event", "recorded_at", "digest"],
+  "properties": {
+    "schema": {"const": "prf-dev.commit-disposition-entry.v1"},
+    "seq": {"type": "integer", "minimum": 1},
+    "previous_digest": {"$ref": "#/$defs/digest"},
+    "digest": {"$ref": "#/$defs/digest"},
+    "recorded_at": {"type": "integer", "minimum": 0},
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lane", "commit", "tree", "status", "issue_refs", "reason", "candidate_id", "integrated_as_commit", "integrated_as_tree", "superseded_by_commit", "superseded_by_tree"],
+      "properties": {
+        "lane": {"enum": ["interactive", "symphony"]},
+        "commit": {"$ref": "#/$defs/git_id"},
+        "tree": {"$ref": "#/$defs/git_id"},
+        "status": {"enum": ["INCLUDE", "HOLD", "EXCLUDE", "INTEGRATED", "SUPERSEDED"]},
+        "issue_refs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "reason": {"type": "string", "minLength": 1},
+        "candidate_id": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/digest"}]},
+        "integrated_as_commit": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/git_id"}]},
+        "integrated_as_tree": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/git_id"}]},
+        "superseded_by_commit": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/git_id"}]},
+        "superseded_by_tree": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/git_id"}]}
+      }
+    }
+  },
+  "$defs": {
+    "git_id": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

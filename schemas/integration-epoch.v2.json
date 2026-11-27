@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://protocol-robustness.github.io/prf-dev/schemas/integration-epoch.v2",
+  "title": "PRF cross-lane integration epoch and disposition completion",
+  "description": "Immutable summary of an exact integration promotion, with source-to-replay mappings and before/after disposition ledger digests.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "status", "integration_base_commit", "selected_candidates", "disposition_ledger_sha256", "disposition_ledger_sha256_after", "integrated_sources", "lane_snapshots", "assembly", "promotion", "fleet_sync", "claim_boundary"],
+  "properties": {
+    "schema": {"const": "prf-dev.integration-epoch.v2"},
+    "status": {"const": "integrated"},
+    "integration_base_commit": {"$ref": "#/$defs/git_id"},
+    "selected_candidates": {"type": "array", "items": {"$ref": "#/$defs/digest"}},
+    "disposition_ledger_sha256": {"$ref": "#/$defs/digest"},
+    "disposition_ledger_sha256_after": {"$ref": "#/$defs/digest"},
+    "integrated_sources": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/integrated_source"}},
+    "lane_snapshots": {"type": "object", "additionalProperties": false, "required": ["interactive", "symphony"],
+      "properties": {"interactive": {"$ref": "#/$defs/snapshot"}, "symphony": {"$ref": "#/$defs/snapshot"}}},
+    "assembly": {"type": "object", "additionalProperties": false, "required": ["ref", "sha256", "commit", "tree"],
+      "properties": {"ref": {"type": "string", "minLength": 1}, "sha256": {"$ref": "#/$defs/digest"}, "commit": {"$ref": "#/$defs/git_id"}, "tree": {"$ref": "#/$defs/git_id"}}},
+    "promotion": {"type": "object", "additionalProperties": false, "required": ["ref", "sha256", "verification"],
+      "properties": {"ref": {"type": "string", "minLength": 1}, "sha256": {"$ref": "#/$defs/digest"}, "verification": {"type": "object", "required": ["schema", "status", "result"], "properties": {"schema": {"const": "prf-dev.integration-verification.v1"}, "status": {"const": "verified"}, "result": {"type": "object"}}}}},
+    "fleet_sync": {"const": "deferred"},
+    "claim_boundary": {"type": "string", "minLength": 1}
+  },
+  "$defs": {
+    "git_id": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "snapshot": {"type": "object", "additionalProperties": false, "required": ["ref", "commit", "tree"],
+      "properties": {"ref": {"type": "string", "minLength": 1}, "commit": {"$ref": "#/$defs/git_id"}, "tree": {"$ref": "#/$defs/git_id"}}},
+    "integrated_source": {"type": "object", "additionalProperties": false, "required": ["lane", "source_commit", "source_tree", "replayed_commit", "replayed_tree"],
+      "properties": {"lane": {"enum": ["interactive", "symphony"]}, "source_commit": {"$ref": "#/$defs/git_id"}, "source_tree": {"$ref": "#/$defs/git_id"}, "replayed_commit": {"$ref": "#/$defs/git_id"}, "replayed_tree": {"$ref": "#/$defs/git_id"}}}
+  }
+}

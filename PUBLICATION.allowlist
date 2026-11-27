@@ -10,6 +10,8 @@ src/prf_dev/__init__.py
 src/prf_dev/integration.py
 src/prf_dev/routine.py
 src/prf_dev/agent_auth.py
+src/prf_dev/candidates.py
+src/prf_dev/dispositions.py
 src/prf_dev/cli.py
 profiles/core.json
 profiles/evm.json
@@ -61,3 +63,8 @@ tests/test_integration.py
 tests/test_routine.py
 schemas/integration-review.v1.json
 schemas/staging-admission.v1.json
+schemas/candidate-submission.v1.json
+schemas/candidate-admission-entry.v1.json
+schemas/integration-epoch.v1.json
+schemas/commit-disposition-entry.v1.json
+tests/test_candidates.py

@@ -13,6 +13,9 @@ from typing import Any
 from prf_dev.integration import IntegrationError, JJRepository
 
 
+_HEX40 = re.compile(r"^[0-9a-f]{40}$")
+
+
 class RoutineError(Exception):
     pass
 
@@ -160,7 +163,8 @@ def staging(repo: JJRepository, submission_path: Path, review_path: Path, *, sta
     successor = next((commit for commit in included if repo.tree(commit) == source_tree), None)
     if not successor:
         raise RoutineError("staging does not include a same-tree successor for the reviewed candidate")
-    _verify_execution_receipts(execution_receipts, source_tree, output.parent)
+    staging_tree = repo.tree(staged)
+    _verify_execution_receipts(execution_receipts, {source_tree, staging_tree}, output.parent)
     _, trust_root = _policy(trust_path)
     if submitted.get("trust_policy_root") != trust_root or reviewed.get("trust_policy_root") != trust_root:
         raise RoutineError("submission/review trust policy differs from staging policy")
@@ -170,7 +174,7 @@ def staging(repo: JJRepository, submission_path: Path, review_path: Path, *, sta
               "review_digest": _digest(reviewed), "source_commit": source,
               "source_tree": source_tree, "staged_successor_commit": successor,
               "staged_successor_tree": repo.tree(successor), "staging_base_commit": base,
-              "staging_result_commit": staged, "staging_result_tree": repo.tree(staged),
+              "staging_result_commit": staged, "staging_result_tree": staging_tree,
               "included_commits": included, "execution_receipts": execution_receipts,
               "created_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")}
     return _signed(record, role="routine-stager", principal=principal, key=key, output=output)
@@ -224,13 +228,17 @@ def _verify_evidence(record: dict, record_path: Path) -> None:
         raise RoutineError("signed evidence digest mismatch")
 
 
-def _verify_execution_receipts(receipts: Any, tree: str, base: Path) -> None:
+def _verify_execution_receipts(receipts: Any, trees: str | set[str], base: Path) -> None:
     if not isinstance(receipts, list) or not receipts:
         raise RoutineError("staging requires digest-bound qualification execution receipts")
+    required_trees = {trees} if isinstance(trees, str) else set(trees)
+    if not required_trees or any(not _HEX40.fullmatch(tree) for tree in required_trees):
+        raise RoutineError("qualification execution receipt tree set is malformed")
+    observed_trees: set[str] = set()
     for index, item in enumerate(receipts):
         if (not isinstance(item, dict) or set(item) != {"command", "status", "tree", "ref", "sha256"}
                 or not isinstance(item.get("command"), str) or not item["command"].strip()
-                or item.get("status") != "passed" or item.get("tree") != tree
+                or item.get("status") != "passed" or item.get("tree") not in required_trees
                 or not isinstance(item.get("ref"), str) or not item["ref"]
                 or not re.fullmatch(r"[0-9a-f]{64}", str(item.get("sha256", "")))):
             raise RoutineError(f"qualification execution receipt {index} is malformed or does not bind the candidate tree")
@@ -270,6 +278,7 @@ def _verify_execution_receipts(receipts: Any, tree: str, base: Path) -> None:
                 "--die-with-parent", "--unshare-user", "--unshare-pid", "--unshare-net",
                 "--cap-drop", "ALL", "--ro-bind", "/", "/", "--proc", "/proc",
                 "--dev", "/dev", "--tmpfs", "/run", "--tmpfs", "/tmp",
+                "--tmpfs", "/home",
             ]
             if runner[1:1 + len(prefix)] != prefix:
                 return False
@@ -281,42 +290,47 @@ def _verify_execution_receipts(receipts: Any, tree: str, base: Path) -> None:
 
             tail = runner[1 + len(prefix):separator]
             masked_paths: set[str] = set()
-            binds = chdirs = 0
+            binds = chdirs = tool_binds = 0
+            executable = artifact.get("executable")
             index = 0
             while index < len(tail):
                 option = tail[index]
                 if option == "--dir" and index + 1 < len(tail):
                     path = Path(tail[index + 1])
-                    if not path.is_absolute() or Path("/tmp") not in path.parents:
+                    if path not in {Path("/run/symphony-tools"), Path("/workspace")}:
                         return False
                     index += 2
                 elif option == "--tmpfs" and index + 1 < len(tail):
                     path = Path(tail[index + 1])
-                    if not path.is_absolute() or not (
-                        Path("/home") in path.parents or Path("/tmp") in path.parents
-                    ):
+                    if path not in {Path("/run"), Path("/tmp"), Path("/home")}:
                         return False
                     index += 2
                 elif option == "--bind" and index + 2 < len(tail):
-                    if tail[index + 1:index + 3] != [cwd, cwd]:
+                    if tail[index + 1:index + 3] != [cwd, "/workspace"]:
                         return False
                     binds += 1
                     index += 3
                 elif option == "--chdir" and index + 1 < len(tail):
-                    if tail[index + 1] != cwd:
+                    if tail[index + 1] != "/workspace":
                         return False
                     chdirs += 1
                     index += 2
                 elif option == "--ro-bind" and index + 2 < len(tail):
                     source, destination = tail[index + 1:index + 3]
-                    if source != "/dev/null" or not Path(destination).is_absolute():
+                    if source == "/dev/null" and Path(destination).is_absolute():
+                        masked_paths.add(destination)
+                    elif (isinstance(executable, str) and Path(executable).is_absolute()
+                          and source == executable and destination == "/run/symphony-tools/command"):
+                        tool_binds += 1
+                    else:
                         return False
-                    masked_paths.add(destination)
                     index += 3
                 else:
                     return False
-            return (binds == 1 and chdirs == 1
-                    and all(key in masked_paths for key in masked_keys))
+            hidden_by_home = lambda key: Path(key) == Path("/home") or Path("/home") in Path(key).parents
+            return (binds == 1 and chdirs == 1 and tool_binds == 1
+                    and artifact.get("argv", [None])[0] == "/run/symphony-tools/command"
+                    and all(key in masked_paths or hidden_by_home(key) for key in masked_keys))
 
         isolated_runner = isolated_runner_valid()
         if (not isinstance(artifact, dict)
@@ -330,8 +344,8 @@ def _verify_execution_receipts(receipts: Any, tree: str, base: Path) -> None:
                 or not isolated_runner
                 or isinstance(artifact.get("exit_code"), bool)
                 or artifact.get("exit_code") != 0
-                or artifact.get("candidate_tree_before") != tree
-                or artifact.get("candidate_tree_after") != tree
+                or artifact.get("candidate_tree_before") != item["tree"]
+                or artifact.get("candidate_tree_after") != item["tree"]
                 or not isinstance(artifact.get("started_at_unix_ns"), int)
                 or isinstance(artifact.get("started_at_unix_ns"), bool)
                 or not isinstance(artifact.get("finished_at_unix_ns"), int)
@@ -342,6 +356,9 @@ def _verify_execution_receipts(receipts: Any, tree: str, base: Path) -> None:
             raise RoutineError(
                 f"qualification execution artifact does not record a successful isolated command on the exact candidate tree: {path}"
             )
+        observed_trees.add(item["tree"])
+    if observed_trees != required_trees:
+        raise RoutineError("qualification execution receipts must cover both the exact source candidate and staging result trees")
 
 
 def verify(repo: JJRepository, submission_path: Path, review_path: Path, staging_path: Path, *, trust_path: Path,
@@ -356,7 +373,11 @@ def verify(repo: JJRepository, submission_path: Path, review_path: Path, staging
         _verify_signature(record, path, trust, expected)
     _verify_evidence(submission_record, submission_path)
     _verify_evidence(review_record, review_path)
-    _verify_execution_receipts(staging_record.get("execution_receipts"), submission_record.get("candidate_tree", ""), staging_path.parent)
+    _verify_execution_receipts(
+        staging_record.get("execution_receipts"),
+        {submission_record.get("candidate_tree", ""), staging_record.get("staging_result_tree", "")},
+        staging_path.parent,
+    )
     if any(item.get("repository_id") != repository_id for item in (submission_record, review_record, staging_record)):
         raise RoutineError("record is outside the requested repository scope")
     if any(item.get("issue") != issue for item in (submission_record, review_record, staging_record)):

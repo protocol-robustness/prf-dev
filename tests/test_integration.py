@@ -584,6 +584,32 @@ class WorkspaceLineageAuditTests(unittest.TestCase):
         self.assertTrue(entry["in_staging"])
         self.assertFalse(entry["in_integration"])
 
+    def test_non_empty_merge_commit_has_first_parent_patch_identity(self):
+        base = self.repo.resolve("integration")
+
+        run(["jj", "-R", str(self.repo_path), "new", base])
+        (self.repo_path / "shared.txt").write_text("base\n", encoding="utf-8")
+        run(["jj", "-R", str(self.repo_path), "new"])
+        common = self.repo.resolve("@-")
+
+        run(["jj", "-R", str(self.repo_path), "new", common])
+        (self.repo_path / "shared.txt").write_text("left branch\n", encoding="utf-8")
+        run(["jj", "-R", str(self.repo_path), "new"])
+        left = self.repo.resolve("@-")
+
+        run(["jj", "-R", str(self.agent_path), "new", common])
+        (self.agent_path / "shared.txt").write_text("right branch\n", encoding="utf-8")
+        run(["jj", "-R", str(self.agent_path), "new"])
+        right = integration.JJRepository(self.agent_path).resolve("@-")
+
+        run(["jj", "-R", str(self.repo_path), "new", left, right])
+        (self.repo_path / "shared.txt").write_text("resolved merge\n", encoding="utf-8")
+        run(["jj", "-R", str(self.repo_path), "new"])
+        merge = self.repo.resolve("@-")
+        self.assertEqual(2, len(self.repo.parents(merge)))
+        self.assertFalse(self.repo.is_empty(merge))
+        self.assertRegex(self.repo.patch_digest(merge), r"^[0-9a-f]{64}$")
+
     def test_clears_after_agent_commit_reaches_both_protected_refs(self):
         commit = self.commit_agent_change("feature.txt", "agent feature\n")
         for ref in ("agent-c-staging", "integration"):

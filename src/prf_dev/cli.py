@@ -11,6 +11,11 @@ import re
 from prf_dev.integration import IntegrationError, JJRepository, audit_workspaces as integration_audit_workspaces, check_staging_stability as integration_check_staging_stability, staging_stability_snapshot as integration_staging_stability_snapshot, preflight as integration_preflight, promote as integration_promote, verify as integration_verify, trigger as integration_trigger, sync_main as integration_sync_main
 from prf_dev.routine import RoutineError, submission as routine_submission, review as routine_review, staging as routine_staging, verify as routine_verify
 from prf_dev.agent_auth import AgentAuthError, issue_challenge as issue_agent_challenge, verify_response as verify_agent_response
+from prf_dev.candidates import (CandidateRegistryError, register as register_candidate, list_candidates,
+                                dependency_closed_selection, integration_cycle_plan, verify_candidate_objects,
+                                register_lane_admission, list_admissions,
+                                capture as capture_candidate)
+from prf_dev.dispositions import DispositionError, latest_dispositions, list_dispositions, record_disposition
 import shutil
 import subprocess
 import sys
@@ -28,6 +33,33 @@ EXAMPLE_DIR = DATA_ROOT / "examples"
 SCHEMA = "workspace-snapshot.v1"
 HASH_INTENT = ":evidence-record"
 IMAGE_RE = re.compile(r"^[^@\s]+@sha256:[a-f0-9]{64}$")
+
+
+def _atomic_write_json(path: Path, value: dict, *, create_only: bool = False) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    data = (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
+    fd, temp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if create_only:
+            os.link(temp_name, path)
+            os.unlink(temp_name)
+        else:
+            os.replace(temp_name, path)
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
 
 
 class PrfDevError(Exception):
@@ -1211,7 +1243,9 @@ def cmd_integration_preflight(args: argparse.Namespace) -> int:
     result = integration_preflight(repo, args.source_ref, args.target_ref, args.admission_record,
                                    staging_refs=staging_refs, main_ref=args.main_ref,
                                    allow_main_recovery=args.main_recovery,
-                                   stability_report=args.stability_report, require_stability=True)
+                                   stability_report=args.stability_report, require_stability=True,
+                                   cycle_assembly=args.cycle_assembly,
+                                   disposition_ledger=args.disposition_ledger)
     return _emit_integration_report(result, args.output, args.repo)
 
 
@@ -1249,7 +1283,9 @@ def cmd_integration_promote(args: argparse.Namespace) -> int:
                                  args.preflight_report, args.preflight_sha256, args.record,
                                  staging_refs=staging_refs, main_ref=report.get("main", {}).get("ref", "main@origin"),
                                  allow_main_recovery=report.get("main_recovery", False),
-                                 promotion_authorization=authorization)
+                                 promotion_authorization=authorization,
+                                 cycle_assembly=args.cycle_assembly,
+                                 disposition_ledger=args.disposition_ledger)
     return _emit_integration_report(result, args.output, args.repo)
 
 
@@ -1349,6 +1385,605 @@ def cmd_agent_verify(args: argparse.Namespace) -> int:
     return 0 if value["status"] == "authenticated" else 1
 
 
+def cmd_candidate_register(args: argparse.Namespace) -> int:
+    try:
+        candidate = json.loads(Path(args.submission).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PrfDevError("--submission must reference a valid candidate submission JSON") from exc
+    verify_candidate_objects(JJRepository(args.repo), candidate)
+    value = register_candidate(args.registry, candidate)
+    print(json.dumps(value, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_candidate_capture(args: argparse.Namespace) -> int:
+    repo = JJRepository(args.repo)
+    candidate = capture_candidate(repo, lane=args.lane, repository_id=args.repository_id,
+        workspace_id=args.workspace_id, source_ref=args.source_ref,
+        integration_base_ref=args.integration_base_ref, lane_base_ref=args.lane_base_ref,
+        issue_refs=args.issue_refs, scope=args.scope, dependencies=args.dependencies or [],
+        evidence_refs=args.evidence_refs or [])
+    output = Path(args.output).expanduser()
+    if output.is_symlink():
+        raise PrfDevError("refusing to overwrite a symlink candidate output")
+    try:
+        fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(candidate, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+    except OSError as exc:
+        raise PrfDevError(f"cannot create candidate submission {output}: {exc}") from exc
+    print(json.dumps({"schema": candidate["schema"], "status": "captured",
+                      "output": str(output), "source_commit": candidate["source_commit"],
+                      "source_tree": candidate["source_tree"]}, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_candidate_list(args: argparse.Namespace) -> int:
+    records = list_candidates(args.registry)
+    print(json.dumps({"schema": "prf-dev.candidate-registry.v1", "candidates": records,
+                      "lane_admissions": list_admissions(args.registry)},
+                     indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_candidate_plan(args: argparse.Namespace) -> int:
+    records = list_candidates(args.registry)
+    result = dependency_closed_selection(records, args.candidate_ids)
+    print(json.dumps({"schema": "prf-dev.dependency-closed-selection.v1", **result}, indent=2, sort_keys=True))
+    return 0 if result["status"] == "dependency-closed" else 1
+
+
+def cmd_candidate_cycle_plan(args: argparse.Namespace) -> int:
+    records = list_candidates(args.registry)
+    admissions = list_admissions(args.registry)
+    result = integration_cycle_plan(JJRepository(args.repo), records, args.candidate_ids,
+        admission_rows=admissions, disposition_rows=list_dispositions(args.ledger),
+        integration_ref=args.integration_ref, interactive_ref=args.interactive_ref,
+        symphony_ref=args.symphony_ref)
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0 if result["status"] == "ready-for-assembly" else 1
+
+
+def cmd_candidate_cycle_assemble(args: argparse.Namespace) -> int:
+    repo = JJRepository(args.repo)
+    records = list_candidates(args.registry)
+    output = Path(args.output).expanduser()
+    resume = None
+    if output.is_file() and not output.is_symlink():
+        try:
+            prior = json.loads(output.read_text())
+            if prior.get("status") == "preparing":
+                resume = prior
+        except (OSError, json.JSONDecodeError) as exc:
+            raise PrfDevError("existing assembly record is unreadable; preserve it") from exc
+    disposition_rows = list_dispositions(args.ledger)
+    if resume:
+        plan = resume.get("plan") or {}
+        digest = hashlib.sha256(json.dumps(disposition_rows, sort_keys=True,
+            separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+        baseline = (plan.get("snapshots", {}).get("integration") or {}).get("commit")
+        if (repo.resolve(args.integration_ref) != baseline
+                or plan.get("disposition_ledger_sha256") != digest
+                or any(snapshot.get("tree") != repo.tree(snapshot.get("commit", ""))
+                    for snapshot in plan.get("snapshots", {}).values())):
+            raise PrfDevError("interrupted assembly plan is stale; preserve it and create a new cycle")
+        result = plan
+    else:
+        result = integration_cycle_plan(repo, records, args.candidate_ids,
+            admission_rows=list_admissions(args.registry), disposition_rows=disposition_rows,
+            integration_ref=args.integration_ref,
+            interactive_ref=args.interactive_ref, symphony_ref=args.symphony_ref)
+    if result["status"] != "ready-for-assembly":
+        existing = Path(args.output).expanduser()
+        if existing.is_file() and not existing.is_symlink():
+            try:
+                prior = json.loads(existing.read_text())
+                prior_baseline = prior["plan"]["snapshots"]["integration"]["commit"]
+                current_baseline = repo.resolve(args.integration_ref)
+            except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
+                raise PrfDevError("existing assembly record cannot be safely retried") from exc
+            if (prior.get("schema") == "prf-dev.integration-cycle-assembly.v1"
+                    and prior.get("status") == "assembled"
+                    and current_baseline == prior_baseline
+                    and result.get("disposition_ledger_sha256") == prior["plan"].get("disposition_ledger_sha256")):
+                print(json.dumps(prior, indent=2, sort_keys=True))
+                return 0
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 1
+    destination = Path(args.workspace).expanduser()
+    if destination.is_symlink():
+        raise PrfDevError("assembly workspace path must not be a symlink")
+    destination_parent = destination.parent.resolve()
+    destination = destination_parent / destination.name
+    if (destination == repo.root or repo.root in destination.parents
+            or destination in repo.root.parents):
+        raise PrfDevError("assembly workspace must be outside the source checkout")
+    destination_parent.mkdir(parents=True, exist_ok=True)
+    if output.is_symlink():
+        raise PrfDevError("assembly record path must not be a symlink")
+    resolved_output = output.parent.resolve() / output.name
+    if resolved_output == repo.root or repo.root in resolved_output.parents:
+        raise PrfDevError("assembly record must be stored outside the source checkout")
+    snapshots = result["snapshots"]
+    identity = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()[:12]
+    workspace_name = "prf-cycle-" + identity
+    # `jj workspace add` must update a working copy and rejects
+    # --ignore-working-copy. Require a clean source checkout before invoking it
+    # so it cannot snapshot unrelated edits as a side effect.
+    status = subprocess.run(["jj", "-R", str(repo.root), "status"], cwd=repo.root,
+                            text=True, capture_output=True, check=False)
+    if status.returncode or "The working copy has no changes." not in status.stdout:
+        raise PrfDevError("source JJ workspace must be clean before assembly; inspect and preserve its working changes")
+    if not output.exists():
+        preparing = {"schema": "prf-dev.integration-cycle-assembly.v1", "status": "preparing",
+            "plan": result, "workspace": str(destination), "workspace_name": workspace_name,
+            "commit": snapshots["integration"]["commit"], "tree": snapshots["integration"]["tree"],
+            "parents": [snapshots["integration"]["commit"]], "replayed_commits": [],
+            "pending_replay": None, "conflicted": False,
+            "claim_boundary": "incomplete isolated candidate; no validation, review, admission, promotion, or fleet sync"}
+        try:
+            _atomic_write_json(output, preparing, create_only=True)
+        except FileExistsError as exc:
+            raise PrfDevError("assembly record appeared concurrently; preserve it and retry") from exc
+    if output.exists():
+        try:
+            prior = json.loads(output.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise PrfDevError("existing assembly record is unreadable; preserve it") from exc
+        prior_baseline = (((prior.get("plan") or {}).get("snapshots") or {}).get("integration") or {}).get("commit")
+        if prior.get("schema") == "prf-dev.integration-cycle-assembly.v1" and prior_baseline != repo.resolve(args.integration_ref):
+            raise PrfDevError("existing assembly uses a stale integration target; preserve it and start a new cycle")
+        if prior.get("schema") != "prf-dev.integration-cycle-assembly.v1" or prior.get("plan") != result:
+            raise PrfDevError("existing assembly record is for a different plan")
+        if prior.get("status") == "assembled":
+            print(json.dumps(prior, indent=2, sort_keys=True))
+            return 0
+    state = prior
+
+    def persist_preparing_state() -> None:
+        _atomic_write_json(output, state)
+    if not (destination / ".jj").exists():
+        if destination.exists():
+            raise PrfDevError("assembly workspace path exists without a JJ workspace; preserve it")
+        add = subprocess.run(["jj", "-R", str(repo.root), "workspace", "add", "--name", workspace_name,
+                "--revision", snapshots["integration"]["commit"], str(destination)],
+                cwd=repo.root, text=True, capture_output=True, check=False)
+        if add.returncode:
+            raise PrfDevError("JJ could not create the isolated assembly workspace: "
+                              + (add.stderr.strip() or add.stdout.strip()))
+    assembled = JJRepository(destination)
+    commit = assembled.resolve("@")
+    baseline = snapshots["integration"]["commit"]
+    if (commit != baseline and assembled.is_empty(commit)
+            and assembled.parents(commit) == [baseline]):
+        selected = subprocess.run(["jj", "-R", str(destination), "edit", baseline],
+            cwd=destination, text=True, capture_output=True, check=False)
+        if selected.returncode:
+            raise PrfDevError("could not select the exact integration baseline in assembly workspace")
+        commit = baseline
+    if not assembled.is_ancestor(baseline, commit):
+        raise PrfDevError("assembly workspace does not descend from the pinned integration target")
+    replayed = []
+    chain = assembled.between(baseline, commit)
+    if (chain == [commit] and assembled.is_empty(commit)
+            and assembled.parents(commit) == [baseline]):
+        selected = subprocess.run(["jj", "-R", str(destination), "edit", baseline],
+            cwd=destination, text=True, capture_output=True, check=False)
+        if selected.returncode:
+            raise PrfDevError("could not restore the exact integration baseline after interruption")
+        commit = baseline
+        chain = []
+    expected_sources = [source["source_commit"] for item in result["replay_plan"] for source in item["commits"]]
+    marked_sources = []
+    for index, item in enumerate(chain):
+        desc = assembled.jj("log", "--no-graph", "-r", item, "-T", "description")
+        found = re.search(r"PRF cycle replay source: ([0-9a-f]{40})", desc)
+        if not found:
+            if index != len(chain) - 1 or len(marked_sources) >= len(expected_sources):
+                raise PrfDevError("assembly workspace contains an untracked commit beyond integration; preserve it for inspection")
+            source_commit = expected_sources[len(marked_sources)]
+            source_parent = repo.parents(source_commit)
+            candidate_parent = assembled.parents(item)
+            if len(source_parent) != 1 or candidate_parent != ([baseline] if not chain[:-1] else [chain[-2]]):
+                raise PrfDevError("interrupted replay parent does not match the selected linear plan")
+            source_patch = repo.jj("diff", "--from", source_parent[0], "--to", source_commit, "--summary")
+            candidate_patch = assembled.jj("diff", "--from", candidate_parent[0], "--to", item, "--summary")
+            if source_patch != candidate_patch:
+                raise PrfDevError("interrupted unmarked commit does not match the next selected source patch")
+            marker = f"PRF cycle replay source: {source_commit}"
+            description = repo.jj("log", "--no-graph", "-r", source_commit, "-T", "description")
+            described = subprocess.run(["jj", "-R", str(destination), "describe", "-r", "@",
+                "-m", (description + "\\n\\n" if description else "") + marker],
+                cwd=destination, text=True, capture_output=True, check=False)
+            if described.returncode:
+                raise PrfDevError("could not recover interrupted replay identity: "
+                                  + (described.stderr.strip() or described.stdout.strip()))
+            item = assembled.resolve("@")
+            chain[index] = item
+            commit = item
+            desc = assembled.jj("log", "--no-graph", "-r", item, "-T", "description")
+            found = re.search(r"PRF cycle replay source: ([0-9a-f]{40})", desc)
+            if not found or found.group(1) != source_commit:
+                raise PrfDevError("interrupted replay marker did not persist")
+        marked_sources.append(found.group(1))
+    if marked_sources != expected_sources[:len(marked_sources)]:
+        raise PrfDevError("assembly workspace replay chain differs from the selected plan")
+    for source_item in result["replay_plan"]:
+        for source in source_item["commits"]:
+            source_commit = source["source_commit"]
+            marker = f"PRF cycle replay source: {source_commit}"
+            match = [item for item in chain if marker in assembled.jj(
+                "log", "--no-graph", "-r", item, "-T", "description")]
+            if len(match) > 1:
+                raise PrfDevError("ambiguous interrupted replay; preserve the workspace for inspection")
+            if match:
+                replay_commit = match[0]
+            else:
+                source_parents = repo.parents(source_commit)
+                if len(source_parents) != 1:
+                    raise PrfDevError("selected source commit no longer has one parent")
+                source_patch = repo.jj("diff", "--from", source_parents[0], "--to", source_commit, "--summary")
+                pending = state.get("pending_replay")
+                if pending is not None:
+                    if (pending.get("source_commit") != source_commit
+                            or pending.get("parent_commit") != commit
+                            or pending.get("source_patch_summary") != source_patch):
+                        raise PrfDevError("interrupted replay checkpoint does not match the next planned source")
+                    children_before = set(pending.get("children_before", []))
+                else:
+                    children_before = set(assembled.jj("log", "--no-graph", "-r", f"children({commit})", "-T",
+                        'commit_id ++ "\\n"').splitlines())
+                    state["pending_replay"] = {"source_commit": source_commit,
+                        "parent_commit": commit, "source_patch_summary": source_patch,
+                        "children_before": sorted(children_before)}
+                    persist_preparing_state()
+                children_after = set(assembled.jj("log", "--no-graph", "-r", f"children({commit})", "-T",
+                    'commit_id ++ "\\n"').splitlines())
+                new_children = sorted(children_after - children_before)
+                interrupted = [item for item in new_children if item and assembled.parents(item) == [commit]
+                    and assembled.jj("diff", "--from", commit, "--to", item, "--summary") == source_patch]
+                if len(new_children) > 1 or (new_children and len(interrupted) != 1):
+                    raise PrfDevError("ambiguous interrupted replay; preserve the workspace for inspection")
+                if interrupted:
+                    replay_commit = assembled.resolve(interrupted[0])
+                else:
+                    duplicated = subprocess.run(["jj", "-R", str(destination), "duplicate", "--onto", commit,
+                        source["source_commit"]], cwd=destination, text=True, capture_output=True, check=False)
+                    if duplicated.returncode:
+                        raise PrfDevError("JJ could not replay selected commit: "
+                                          + (duplicated.stderr.strip() or duplicated.stdout.strip()))
+                    output_text = duplicated.stdout + duplicated.stderr
+                    match_id = re.search(r"as [^ ]+ ([0-9a-f]{8,40})", output_text)
+                    if not match_id:
+                        raise PrfDevError("could not identify the new selectively replayed commit: " + output_text.strip())
+                    replay_commit = assembled.resolve(match_id.group(1))
+                if assembled.parents(replay_commit) != [commit]:
+                    raise PrfDevError("selected replay did not produce a single-parent commit")
+                description = repo.jj("log", "--no-graph", "-r", source_commit, "-T", "description")
+                described = subprocess.run(["jj", "-R", str(destination), "describe", "-r", replay_commit,
+                    "-m", (description + "\\n\\n" if description else "") + marker],
+                    cwd=destination, text=True, capture_output=True, check=False)
+                if described.returncode:
+                    raise PrfDevError("could not bind replayed commit to its source identity")
+                edit = subprocess.run(["jj", "-R", str(destination), "edit", replay_commit],
+                    cwd=destination, text=True, capture_output=True, check=False)
+                if edit.returncode:
+                    raise PrfDevError("JJ could not select replayed commit in assembly workspace")
+                chain.append(replay_commit)
+            replayed.append({"source_commit": source["source_commit"], "source_tree": source["source_tree"],
+                "replayed_commit": replay_commit, "replayed_tree": assembled.tree(replay_commit)})
+            commit = replay_commit
+            state["pending_replay"] = None
+            state["commit"] = commit
+            state["tree"] = assembled.tree(commit)
+            state["parents"] = assembled.parents(commit)
+            state["replayed_commits"] = replayed
+            persist_preparing_state()
+    tree = assembled.tree(commit)
+    conflicted = assembled.conflict(commit)
+    parents = assembled.parents(commit)
+    if len(parents) != 1 or not assembled.is_ancestor(baseline, commit):
+        raise PrfDevError("selective candidate is not a linear descendant of the pinned integration target")
+    record = {"schema": "prf-dev.integration-cycle-assembly.v1",
+        "status": "blocked-conflicts" if conflicted else "assembled",
+        "plan": result, "workspace": str(destination), "workspace_name": workspace_name,
+        "commit": commit, "tree": tree, "parents": parents, "replayed_commits": replayed,
+        "conflicted": conflicted,
+        "claim_boundary": "isolated merge candidate only; no validation, review, admission, promotion, or fleet sync"}
+    _atomic_write_json(output, record)
+    print(json.dumps(record, indent=2, sort_keys=True))
+    return 0 if not conflicted else 1
+
+
+def cmd_candidate_cycle_check(args: argparse.Namespace) -> int:
+    source = Path(args.assembly).expanduser()
+    if source.is_symlink():
+        raise PrfDevError("assembly record must not be a symlink")
+    try:
+        original_bytes = source.read_bytes()
+        original = json.loads(original_bytes)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PrfDevError("--assembly must reference a valid cycle assembly record") from exc
+    if (not isinstance(original, dict) or original.get("schema") != "prf-dev.integration-cycle-assembly.v1"
+            or not isinstance(original.get("workspace"), str) or not isinstance(original.get("parents"), list)):
+        raise PrfDevError("assembly record does not match the cross-lane assembly contract")
+    output = Path(args.output).expanduser()
+    if output.exists() or output.is_symlink():
+        raise PrfDevError("cycle check output already exists; preserve the existing evidence")
+    workspace = Path(original["workspace"]).expanduser()
+    if workspace.is_symlink() or not (workspace / ".jj").exists():
+        raise PrfDevError("assembly workspace is missing or unsafe")
+    if (output.parent.resolve() / output.name) == workspace.resolve() or workspace.resolve() in (output.parent.resolve() / output.name).parents:
+        raise PrfDevError("cycle check record must be stored outside the assembly workspace")
+    try:
+        result = subprocess.run(["jj", "-R", str(workspace), "status"], cwd=workspace,
+                                text=True, capture_output=True, check=False)
+    except OSError as exc:
+        raise PrfDevError(f"cannot inspect assembly workspace: {exc}") from exc
+    if result.returncode:
+        raise PrfDevError("JJ could not inspect the assembly workspace: " + (result.stderr.strip() or result.stdout.strip()))
+    assembled = JJRepository(workspace)
+    commit = assembled.resolve("@")
+    parents_text = assembled.jj("log", "--no-graph", "-r", original.get("commit", "@"), "-T",
+        'parents.map(|p| p.commit_id()).join("\\n")')
+    parents = sorted(parents_text.splitlines())
+    expected = sorted(set(original["parents"]))
+    if parents != expected:
+        raise PrfDevError("recorded candidate parent identities changed; preserve and reconcile the workspace")
+    if not assembled.is_ancestor(original.get("commit", ""), commit):
+        raise PrfDevError("assembly workspace no longer descends from its recorded candidate")
+    conflicted = assembled.conflict(commit)
+    if conflicted:
+        record = {"schema": "prf-dev.integration-cycle-assembly.v1", "status": "blocked-conflicts",
+            "plan": original.get("plan"), "workspace": str(workspace),
+            "workspace_name": original.get("workspace_name"), "commit": commit,
+            "tree": assembled.tree(commit), "parents": parents, "conflicted": True,
+            "supersedes_sha256": hashlib.sha256(original_bytes).hexdigest(),
+            "claim_boundary": "conflicted isolated merge candidate; no validation, review, admission, promotion, or fleet sync"}
+    else:
+        record = {"schema": "prf-dev.integration-cycle-assembly.v1", "status": "assembled",
+            "plan": original.get("plan"), "workspace": str(workspace),
+            "workspace_name": original.get("workspace_name"), "commit": commit,
+            "tree": assembled.tree(commit), "parents": parents, "conflicted": False,
+            "supersedes_sha256": hashlib.sha256(original_bytes).hexdigest(),
+            "claim_boundary": "isolated merge candidate only; no validation, review, admission, promotion, or fleet sync"}
+    try:
+        _atomic_write_json(output, record, create_only=True)
+    except FileExistsError as exc:
+        raise PrfDevError("cycle check output appeared concurrently; preserve it") from exc
+    print(json.dumps(record, indent=2, sort_keys=True))
+    return 0 if not conflicted else 1
+
+
+def cmd_candidate_cycle_record(args: argparse.Namespace) -> int:
+    assembly_path = Path(args.assembly).expanduser()
+    promotion_path = Path(args.promotion).expanduser()
+    output = Path(args.output).expanduser()
+    if any(path.is_symlink() or not path.is_file() for path in (assembly_path, promotion_path)):
+        raise PrfDevError("assembly and promotion records must be regular non-symlink files")
+    if output.is_symlink():
+        raise PrfDevError("integration epoch output must not be a symlink")
+    try:
+        assembly_bytes = assembly_path.read_bytes()
+        assembly = json.loads(assembly_bytes)
+        promotion_bytes = promotion_path.read_bytes()
+        promotion = json.loads(promotion_bytes)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PrfDevError("assembly or promotion record is invalid JSON") from exc
+    if (not isinstance(assembly, dict) or assembly.get("schema") != "prf-dev.integration-cycle-assembly.v1"
+            or assembly.get("status") != "assembled" or assembly.get("conflicted") is not False):
+        raise PrfDevError("epoch recording requires a conflict-free assembled candidate")
+    repo = JJRepository(args.repo)
+    verification = integration_verify(repo, promotion_path)
+    source = promotion.get("source") or {}
+    target_before = promotion.get("target_before") or {}
+    plan = assembly.get("plan") or {}
+    baseline = ((plan.get("snapshots") or {}).get("integration") or {}).get("commit")
+    if (source.get("commit") != assembly.get("commit") or source.get("tree") != assembly.get("tree")
+            or target_before.get("commit") != baseline):
+        raise PrfDevError("promotion does not bind the exact assembled candidate and integration baseline")
+    lane_snapshots = plan.get("snapshots") or {}
+    interactive_snapshot, symphony_snapshot = lane_snapshots.get("interactive"), lane_snapshots.get("symphony")
+    if (not isinstance(baseline, str) or not isinstance(interactive_snapshot, dict)
+            or not isinstance(symphony_snapshot, dict)
+            or not isinstance(lane_snapshots.get("integration"), dict)
+            or not isinstance(interactive_snapshot.get("commit"), str)
+            or not isinstance(symphony_snapshot.get("commit"), str)):
+        raise PrfDevError("assembly record lacks exact lane snapshot identities")
+    parents_text = repo.jj("log", "--no-graph", "-r", assembly["commit"], "-T",
+        'parents.map(|p| p.commit_id()).join("\\n")')
+    expected_parents = sorted(assembly.get("parents", []))
+    if (sorted(parents_text.splitlines()) != expected_parents
+            or not repo.is_ancestor(baseline, assembly["commit"])
+            or repo.tree(assembly["commit"]) != assembly["tree"]):
+        raise PrfDevError("promotion source no longer matches the recorded selective assembly lineage/tree")
+    for snapshot in (lane_snapshots["integration"], interactive_snapshot, symphony_snapshot):
+        if snapshot.get("tree") != repo.tree(snapshot.get("commit", "")):
+            raise PrfDevError("recorded integration/lane snapshot tree does not match its commit")
+    ledger_path = Path(args.ledger).expanduser()
+    rows = list_dispositions(ledger_path)
+    planned_digest = plan.get("disposition_ledger_sha256")
+    prefix_length = None
+    for length in range(len(rows) + 1):
+        digest = hashlib.sha256(json.dumps(rows[:length], sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False).encode()).hexdigest()
+        if digest == planned_digest:
+            prefix_length = length
+            break
+    if prefix_length is None:
+        raise PrfDevError("disposition ledger does not contain the exact digest-bound assembly snapshot")
+    initial_rows = rows[:prefix_length]
+    later_rows = rows[prefix_length:]
+    initial_latest = latest_dispositions(initial_rows)
+    replayed = assembly.get("replayed_commits")
+    if not isinstance(replayed, list) or not replayed:
+        raise PrfDevError("assembly record has no selected replay map")
+    selected_sources: dict[str, dict[str, Any]] = {}
+    for item in replayed:
+        if not isinstance(item, dict):
+            raise PrfDevError("assembly replay map is malformed")
+        source_commit = item.get("source_commit")
+        if not isinstance(source_commit, str) or source_commit in selected_sources:
+            raise PrfDevError("assembly replay map has a missing or duplicate source commit")
+        matches = [(lane, event) for (lane, commit), event in initial_latest.items() if commit == source_commit]
+        if len(matches) != 1:
+            raise PrfDevError(f"assembly source has no unique ledger disposition: {source_commit}")
+        lane, event = matches[0]
+        if (event.get("status") != "INCLUDE" or event.get("tree") != item.get("source_tree")
+                or event.get("patch_sha256") != repo.patch_digest(source_commit)
+                or event.get("candidate_id") not in set(plan.get("selected_candidate_ids", []))):
+            raise PrfDevError(f"assembly source was not included by the pinned ledger: {source_commit}")
+        selected_sources[source_commit] = {"lane": lane, **item}
+    for row in later_rows:
+        event = row["event"]
+        expected = selected_sources.get(event["commit"])
+        if (not expected or event["status"] != "INTEGRATED"
+                or event.get("integrated_as_commit") != expected.get("replayed_commit")
+                or event.get("integrated_as_tree") != expected.get("replayed_tree")):
+            raise PrfDevError("post-assembly ledger entries are not the expected integration transitions")
+    latest = latest_dispositions(rows)
+    for source_commit, item in selected_sources.items():
+        current = latest.get((item["lane"], source_commit))
+        if current is None:
+            raise PrfDevError(f"selected source is absent from the current disposition ledger: {source_commit}")
+        if current["status"] == "INTEGRATED":
+            if (current.get("integrated_as_commit") != item.get("replayed_commit")
+                    or current.get("integrated_as_tree") != item.get("replayed_tree")):
+                raise PrfDevError(f"selected source was integrated with a different replay mapping: {source_commit}")
+        elif current["status"] != "INCLUDE":
+            raise PrfDevError(f"selected source has an unexpected disposition after assembly: {source_commit}")
+    integrated_sources = [{"lane": item["lane"], "source_commit": source_commit,
+        "source_tree": item["source_tree"], "replayed_commit": item["replayed_commit"],
+        "replayed_tree": item["replayed_tree"]}
+        for source_commit, item in sorted(selected_sources.items())]
+    record = {"schema": "prf-dev.integration-epoch.v2", "status": "integrated",
+        "integration_base_commit": baseline,
+        "selected_candidates": plan.get("selected_candidate_ids", []),
+        "disposition_ledger_sha256": planned_digest,
+        "integrated_sources": integrated_sources,
+        "lane_snapshots": {lane: (plan.get("snapshots") or {}).get(lane)
+                           for lane in ("interactive", "symphony")},
+        "assembly": {"ref": str(assembly_path.resolve()),
+                     "sha256": hashlib.sha256(assembly_bytes).hexdigest(),
+                     "commit": assembly["commit"], "tree": assembly["tree"]},
+        "promotion": {"ref": str(promotion_path.resolve()),
+                      "sha256": hashlib.sha256(promotion_bytes).hexdigest(),
+                      "verification": verification},
+        "fleet_sync": "deferred",
+        "claim_boundary": "records a verified integration promotion and idempotently marks included source commits integrated; no further ref mutation"}
+    output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    output = output.parent.resolve() / output.name
+    encoded = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode()
+    current_ledger_sha256 = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False).encode()).hexdigest()
+    fd, temp_name = tempfile.mkstemp(prefix=output.name + ".", suffix=".tmp", dir=output.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temp_name, output)
+        except FileExistsError:
+            try:
+                existing = json.loads(output.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise PrfDevError("existing integration epoch is unreadable; preserve it") from exc
+            stable_existing = json.loads(json.dumps(existing))
+            stable_record = json.loads(json.dumps(record))
+            completed_ledger_digest = stable_existing.pop("disposition_ledger_sha256_after", None)
+            if completed_ledger_digest is not None and completed_ledger_digest != current_ledger_sha256:
+                raise PrfDevError("existing integration epoch completion digest does not match the current ledger")
+            if isinstance(stable_existing.get("promotion"), dict):
+                stable_existing["promotion"].pop("verification", None)
+            stable_record["promotion"].pop("verification", None)
+            if stable_existing != stable_record:
+                raise PrfDevError("existing integration epoch belongs to a different cycle")
+        dir_fd = os.open(output.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+    # Append the ledger transitions after the immutable epoch exists. A retry
+    # can safely resume here if interruption occurs partway through the loop.
+    for source_commit, item in selected_sources.items():
+        current = latest_dispositions(list_dispositions(ledger_path)).get((item["lane"], source_commit))
+        if current and current.get("status") == "INTEGRATED":
+            continue
+        record_disposition(ledger_path, repo, lane=item["lane"], commit=source_commit,
+            status="INTEGRATED", issue_refs=list(initial_latest[(item["lane"], source_commit)].get("issue_refs", [])),
+            reason=f"included by verified integration promotion {source.get('commit')}",
+            integrated_as_commit=item.get("replayed_commit"),
+            integration_ref="integration")
+    final_ledger = list_dispositions(ledger_path)
+    final_latest = latest_dispositions(final_ledger)
+    for source_commit, item in selected_sources.items():
+        current = final_latest[(item["lane"], source_commit)]
+        if (current.get("status") != "INTEGRATED"
+                or current.get("integrated_as_commit") != item.get("replayed_commit")
+                or current.get("integrated_as_tree") != item.get("replayed_tree")):
+            raise PrfDevError("integration epoch was written, but ledger completion needs recovery")
+    final_record = json.loads(output.read_text(encoding="utf-8"))
+    final_digest = hashlib.sha256(json.dumps(final_ledger, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False).encode()).hexdigest()
+    if final_record.get("disposition_ledger_sha256_after") == final_digest:
+        print(json.dumps(final_record, indent=2, sort_keys=True))
+        return 0
+    final_record["disposition_ledger_sha256_after"] = final_digest
+    # The final ledger digest is written as a separate completion marker so a
+    # crash before this update is recoverable from the immutable epoch payload.
+    fd, temp_name = tempfile.mkstemp(prefix=output.name + ".", suffix=".complete.tmp", dir=output.parent)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(final_record, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temp_name, output)
+    dir_fd = os.open(output.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+    print(json.dumps(record, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_candidate_admit(args: argparse.Namespace) -> int:
+    value = register_lane_admission(args.registry, JJRepository(args.repo),
+        candidate_id=args.candidate_id, lane_ref=args.lane_ref, receipt_path=args.receipt,
+        submission_path=args.submission, review_path=args.review,
+        trust_policy_path=args.trust_policy)
+    print(json.dumps(value, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_candidate_disposition_record(args: argparse.Namespace) -> int:
+    value = record_disposition(args.ledger, JJRepository(args.repo), lane=args.lane,
+        commit=args.commit, status=args.status, issue_refs=args.issue_refs,
+        reason=args.reason, candidate_id=args.candidate_id,
+        integrated_as_commit=args.integrated_as_commit,
+        superseded_by_commit=args.superseded_by_commit,
+        integration_ref=args.integration_ref)
+    print(json.dumps(value, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_candidate_disposition_list(args: argparse.Namespace) -> int:
+    print(json.dumps({"schema": "prf-dev.commit-disposition-ledger.v1",
+                      "entries": list_dispositions(args.ledger)}, indent=2, sort_keys=True))
+    return 0
+
+
 def _check_routine_record(path: Path, kind: str) -> None:
     schema = _load_json(SCHEMA_DIR / "routine-records.v1.json")
     _validate_schema_value(_load_json(path), schema["$defs"][kind], f"routine {kind}", schema)
@@ -1423,6 +2058,8 @@ def build_parser() -> argparse.ArgumentParser:
     preflight.add_argument("--admission-record", required=True, help="review/staging/validation evidence JSON")
     preflight.add_argument("--stability-report", required=True,
                            help="successful fresh quiet-window report for all staging refs")
+    preflight.add_argument("--cycle-assembly", help="exact selective cycle assembly record")
+    preflight.add_argument("--disposition-ledger", help="digest-chained cycle disposition ledger")
     preflight.add_argument("--output", help="write the deterministic report outside the repository")
     preflight.set_defaults(func=cmd_integration_preflight)
     audit = integration_sub.add_parser("audit-workspaces", help="find committed agent changes not in staging or integration")
@@ -1456,6 +2093,8 @@ def build_parser() -> argparse.ArgumentParser:
     promote_cmd.add_argument("--staging-refs", nargs="+",
                              help="staging streams covered by fresh lineage preflight (default: agent-c-staging symphony-staging)")
     promote_cmd.add_argument("--record", required=True, help="new durable promotion record path outside the repository")
+    promote_cmd.add_argument("--cycle-assembly", help="exact selective cycle assembly record")
+    promote_cmd.add_argument("--disposition-ledger", help="digest-chained cycle disposition ledger")
     promote_cmd.add_argument("--repository-id", required=True)
     promote_cmd.add_argument("--agent-trust-policy", required=True)
     promote_cmd.add_argument("--agent-auth-state", required=True)
@@ -1530,6 +2169,94 @@ def build_parser() -> argparse.ArgumentParser:
     auth_verify_cmd.add_argument("--target-ref")
     auth_verify_cmd.add_argument("--role", choices=["interactive-agent", "integration-promoter"], default="interactive-agent")
     auth_verify_cmd.set_defaults(func=cmd_agent_verify)
+    candidate = sub.add_parser("candidate", help="shared exact-source candidate inventory (not staging admission)")
+    candidate_sub = candidate.add_subparsers(dest="candidate_command", required=True)
+    candidate_capture = candidate_sub.add_parser("capture", help="write a submission from explicit JJ refs")
+    candidate_capture.add_argument("--repo", required=True)
+    candidate_capture.add_argument("--lane", required=True, choices=["interactive", "symphony"])
+    candidate_capture.add_argument("--repository-id", required=True)
+    candidate_capture.add_argument("--workspace-id", required=True)
+    candidate_capture.add_argument("--source-ref", required=True)
+    candidate_capture.add_argument("--integration-base-ref", required=True)
+    candidate_capture.add_argument("--lane-base-ref", required=True)
+    candidate_capture.add_argument("--issue-refs", nargs="*", default=[])
+    candidate_capture.add_argument("--scope", required=True)
+    candidate_capture.add_argument("--dependencies", nargs="*", default=[])
+    candidate_capture.add_argument("--evidence-refs", nargs="*", default=[])
+    candidate_capture.add_argument("--output", required=True)
+    candidate_capture.set_defaults(func=cmd_candidate_capture)
+    candidate_register = candidate_sub.add_parser("register", help="idempotently register an immutable lane submission")
+    candidate_register.add_argument("--repo", required=True, help="JJ repository that can resolve the submitted commits")
+    candidate_register.add_argument("--registry", required=True, help="private or shared append-only registry JSONL path")
+    candidate_register.add_argument("--submission", required=True, help="candidate-submission.v1 JSON")
+    candidate_register.set_defaults(func=cmd_candidate_register)
+    candidate_list = candidate_sub.add_parser("list", help="verify and list registered candidates")
+    candidate_list.add_argument("--registry", required=True)
+    candidate_list.set_defaults(func=cmd_candidate_list)
+    candidate_plan = candidate_sub.add_parser("plan", help="compute dependency-closed selection by candidate ID")
+    candidate_plan.add_argument("--registry", required=True)
+    candidate_plan.add_argument("--candidate-ids", nargs="+", required=True)
+    candidate_plan.set_defaults(func=cmd_candidate_plan)
+    candidate_admit = candidate_sub.add_parser("admit", help="bind an existing lane staging receipt to a registered candidate")
+    candidate_admit.add_argument("--repo", required=True)
+    candidate_admit.add_argument("--registry", required=True)
+    candidate_admit.add_argument("--candidate-id", required=True)
+    candidate_admit.add_argument("--lane-ref", required=True)
+    candidate_admit.add_argument("--receipt", required=True,
+        help="signed routine staging receipt for interactive candidates or Symphony staging receipt JSON")
+    candidate_admit.add_argument("--submission", help="signed routine submission (interactive lane)")
+    candidate_admit.add_argument("--review", help="signed routine review (interactive lane)")
+    candidate_admit.add_argument("--trust-policy", help="independently managed routine trust policy (interactive lane)")
+    candidate_admit.set_defaults(func=cmd_candidate_admit)
+    disposition_parent = candidate_sub.add_parser("disposition", help="digest-bound per-commit decisions")
+    disposition_sub = disposition_parent.add_subparsers(dest="disposition_command", required=True)
+    disposition_record = disposition_sub.add_parser("record", help="append a digest-bound commit disposition")
+    disposition_record.add_argument("--repo", required=True)
+    disposition_record.add_argument("--ledger", required=True)
+    disposition_record.add_argument("--lane", choices=["interactive", "symphony"], required=True)
+    disposition_record.add_argument("--commit", required=True)
+    disposition_record.add_argument("--status", choices=["INCLUDE", "HOLD", "EXCLUDE", "INTEGRATED", "SUPERSEDED"], required=True)
+    disposition_record.add_argument("--issue-refs", nargs="*", default=[])
+    disposition_record.add_argument("--reason", required=True)
+    disposition_record.add_argument("--candidate-id")
+    disposition_record.add_argument("--integrated-as-commit")
+    disposition_record.add_argument("--superseded-by-commit")
+    disposition_record.add_argument("--integration-ref", default="integration")
+    disposition_record.set_defaults(func=cmd_candidate_disposition_record)
+    disposition_list = disposition_sub.add_parser("list", help="verify and list the disposition ledger")
+    disposition_list.add_argument("--ledger", required=True)
+    disposition_list.set_defaults(func=cmd_candidate_disposition_list)
+    cycle_plan = candidate_sub.add_parser("cycle-plan", help="read-only cross-lane readiness check against pinned staging refs")
+    cycle_plan.add_argument("--repo", required=True, help="JJ repository containing integration and both staging refs")
+    cycle_plan.add_argument("--registry", required=True)
+    cycle_plan.add_argument("--ledger", required=True, help="digest-chained commit disposition ledger")
+    cycle_plan.add_argument("--candidate-ids", nargs="+", required=True)
+    cycle_plan.add_argument("--integration-ref", default="integration")
+    cycle_plan.add_argument("--interactive-ref", default="agent-c-staging")
+    cycle_plan.add_argument("--symphony-ref", default="symphony-staging")
+    cycle_plan.set_defaults(func=cmd_candidate_cycle_plan)
+    cycle_assemble = candidate_sub.add_parser("cycle-assemble", help="assemble dependency-closed lane snapshots in an isolated JJ workspace")
+    cycle_assemble.add_argument("--repo", required=True)
+    cycle_assemble.add_argument("--registry", required=True)
+    cycle_assemble.add_argument("--ledger", required=True, help="digest-chained commit disposition ledger")
+    cycle_assemble.add_argument("--candidate-ids", nargs="+", required=True)
+    cycle_assemble.add_argument("--workspace", required=True, help="new disposable workspace path outside the source checkout")
+    cycle_assemble.add_argument("--output", required=True, help="new durable assembly record path")
+    cycle_assemble.add_argument("--integration-ref", default="integration")
+    cycle_assemble.add_argument("--interactive-ref", default="agent-c-staging")
+    cycle_assemble.add_argument("--symphony-ref", default="symphony-staging")
+    cycle_assemble.set_defaults(func=cmd_candidate_cycle_assemble)
+    cycle_check = candidate_sub.add_parser("cycle-check", help="record the resolved tree after manual conflict reconciliation")
+    cycle_check.add_argument("--assembly", required=True, help="prior immutable cycle assembly record")
+    cycle_check.add_argument("--output", required=True, help="new immutable checked assembly record")
+    cycle_check.set_defaults(func=cmd_candidate_cycle_check)
+    cycle_record = candidate_sub.add_parser("cycle-record", help="link an assembled candidate to a verified promotion as an integration epoch")
+    cycle_record.add_argument("--repo", required=True)
+    cycle_record.add_argument("--assembly", required=True)
+    cycle_record.add_argument("--promotion", required=True)
+    cycle_record.add_argument("--ledger", required=True)
+    cycle_record.add_argument("--output", required=True)
+    cycle_record.set_defaults(func=cmd_candidate_cycle_record)
     return parser
 
 
@@ -1537,7 +2264,7 @@ def main() -> int:
     try:
         args = build_parser().parse_args()
         return args.func(args)
-    except (PrfDevError, IntegrationError, RoutineError, AgentAuthError) as exc:
+    except (PrfDevError, IntegrationError, RoutineError, AgentAuthError, CandidateRegistryError, DispositionError) as exc:
         print(f"prf-dev: {exc}", file=sys.stderr)
         return 2
 

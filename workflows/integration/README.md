@@ -31,6 +31,156 @@ preflight's source is an immutable candidate commit ID.
 Review the embedded inventory before promotion; `preflight.status: ready` does not mean unrelated
 workspace commits have been admitted.
 
+## Shared cross-lane candidate inventory
+
+`prf-dev candidate` is an append-only inventory for exact submissions from the interactive/JJQ and
+Symphony lanes. A submission (`schemas/candidate-submission.v1.json`) records source commit/tree,
+qualified integration base, lane admission base, issue references, explicit candidate dependencies,
+scope, and evidence references. Register a lane-produced record with `prf-dev candidate register --repo <jj-repo>
+--registry <path> --submission <record.json>`; registration resolves each commit/tree pair from that
+repository before recording it. Use `candidate list` to verify the hash-linked journal and `candidate
+plan --candidate-ids ...` to produce a dependency-closed selection in dependency order. Its
+`dependency-closed` status means only that registered dependencies are present; it does not mean the
+candidates have passed lane admission or are ready for integration.
+
+`candidate capture` writes this schema from explicit `--source-ref`, `--integration-base-ref`, and
+`--lane-base-ref` values. The caller must select the correct refs from assignment and lane records;
+the command resolves them and records their trees but does not infer their relationship or decide
+that the candidate is ready. For example:
+
+```sh
+prf-dev candidate capture --repo /path/to/prf-jj-workspace --lane symphony \
+  --repository-id prf --workspace-id PRO-123 --source-ref <candidate-commit> \
+  --integration-base-ref <pinned-integration-commit> --lane-base-ref <pinned-symphony-base> \
+  --issue-refs PRO-123 --scope "PRO-123 acceptance criteria" \
+  --output /path/to/PRO-123-candidate.json
+prf-dev candidate register --repo /path/to/prf-jj-workspace \
+  --registry /path/to/candidates.jsonl --submission /path/to/PRO-123-candidate.json
+```
+
+After lane admission, bind that candidate to its lane's existing evidence with `candidate admit`.
+Interactive/JJQ submissions provide the signed submission, review, staging receipt, and trust policy;
+the command runs the existing routine verifier. Symphony submissions use the existing
+`symphony-staging-receipt.v1`. The command checks exact candidate commit/tree, issue, repository,
+current staging tip, and candidate ancestry, then appends a hash-linked admission event. The Symphony
+receipt check is structural: it does not authenticate the host process or signer isolation.
+
+`candidate cycle-plan` classifies each lane relative to integration as equal, behind, ahead,
+diverged, or unknown. Equal and behind lanes contribute no new commits. For diverged histories it
+classifies the lane-side range from the unique merge base; unknown or ambiguous ancestry blocks.
+Every non-empty lane commit must have a digest-chained disposition. Only explicitly selected
+`INCLUDE` commits and their registered candidate dependencies are replayed, in dependency order;
+`HOLD`, `EXCLUDE`, `INTEGRATED`, and `SUPERSEDED` work is retained in the ledger and omitted.
+The plan binds the ledger digest and exact integration/lane snapshots.
+
+`candidate cycle-assemble` repeats those checks and selectively duplicates only planned commits
+onto a disposable workspace created at the pinned integration commit. The aggregate is a linear
+descendant of integration; staging lane tips are recorded as evidence and are not merge parents.
+It requires a clean source working copy because JJ workspace creation snapshots the selected
+checkout. It never moves a bookmark. A retry with an existing assembled record is idempotent only
+while integration and the disposition ledger still match. An interrupted workspace can be reused
+with the same plan; ambiguous or unexpected commits are preserved for inspection and block resume.
+Stale integration targets are rejected. A conflicted replay is retained for reconciliation; the
+command does not resolve semantic conflicts. After an operator resolves conflicts in that workspace,
+`candidate cycle-check` verifies the pinned candidate parent and integration ancestry and writes a
+new assembly record linked to the prior record digest. The resolved tree then requires full
+aggregate review and qualification like any other assembled candidate.
+
+Record a decision for every non-empty lane commit before planning. For example:
+
+```sh
+prf-dev candidate disposition record --repo /path/to/prf-jj-workspace \
+  --ledger /path/to/commit-dispositions.jsonl --lane interactive \
+  --commit <full-commit-id> --status HOLD --issue-refs PRO-123 \
+  --reason "defer until dependent API candidate is ready"
+```
+
+Disposition events are append-only and tree-bound. Exact retries are idempotent. A held commit can
+return to `INCLUDE` with its candidate ID; an integrated or superseded commit cannot be reopened.
+The cycle plan and assembler validate the full ledger chain and selected tree identities.
+
+```sh
+prf-dev candidate admit --repo /path/to/prf-jj-workspace \
+  --registry /path/to/candidates.jsonl --candidate-id <candidate-id> \
+  --lane-ref agent-c-staging --receipt /path/to/routine-staging.json \
+  --submission /path/to/routine-submission.json --review /path/to/routine-review.json \
+  --trust-policy /path/to/routine-trust-policy.json
+
+prf-dev candidate cycle-plan --repo /path/to/prf-jj-workspace \
+  --registry /path/to/candidates.jsonl --ledger /path/to/commit-dispositions.jsonl \
+  --candidate-ids <candidate-id> [<candidate-id> ...]
+
+prf-dev candidate cycle-assemble --repo /path/to/prf-jj-workspace \
+  --registry /path/to/candidates.jsonl --ledger /path/to/commit-dispositions.jsonl \
+  --candidate-ids <candidate-id> [<candidate-id> ...] \
+  --workspace /tmp/prf-integration-cycle-<id> \
+  --output /path/to/integration-cycle-assembly.json
+
+# After resolving any conflict in the isolated workspace:
+prf-dev candidate cycle-check --assembly /path/to/integration-cycle-assembly.json \
+  --output /path/to/integration-cycle-resolved.json
+```
+
+Review and qualification must cover the exact assembled commit/tree and its full ordered range from
+integration. Use the existing aggregate review and `integration preflight`/`integration promote`
+workflow with a v2 admission record and fresh stability evidence. `candidate cycle-assemble` is not
+an integration approval, and it does not automatically run tests, create reviewer evidence, perform
+promotion authorization, promote, or synchronize agent workspaces. The existing one-issue
+`integration trigger` is not the cross-lane batch interface; use the aggregate admission and guarded
+preflight/promote path for multi-issue cycles. For a selective cycle candidate, pass both
+`--cycle-assembly` and `--disposition-ledger` to preflight and promote. Preflight verifies the
+assembly's source/target/tree and ledger digest; promote repeats that verification under its lock.
+The ledger must still show each replayed source as `INCLUDE` at both checks.
+
+After a successful `integration promote` and `integration verify`, `candidate cycle-record` creates
+an immutable integration-epoch summary that binds selected candidate IDs, lane snapshots, the exact
+assembled tree, the verified promotion record, and before/after disposition-ledger digests. It
+records fleet synchronization as deferred; fleet synchronization remains outside this workflow.
+`cycle-record` transitions each replayed source from `INCLUDE` to `INTEGRATED`, mapping it to the
+corresponding replayed commit/tree in the verified integration history. The operation is retryable
+after interruption: a matching existing epoch is accepted and completed source transitions are
+checked and skipped. Do not begin the next cycle until the epoch records the final ledger digest and
+every selected source is `INTEGRATED`.
+
+```sh
+prf-dev candidate cycle-record --repo /path/to/prf-jj-workspace \
+  --assembly /path/to/integration-cycle-resolved.json \
+  --promotion /path/to/promotion-record.json \
+  --ledger /path/to/commit-dispositions.jsonl \
+  --output /path/to/integration-epoch.json
+```
+
+For cycle candidates, run the guarded commands with the same evidence paths:
+
+```sh
+prf-dev integration preflight --repo /path/to/prf-jj-workspace \
+  --source-ref <assembled-commit> --target-ref integration \
+  --admission-record /path/to/integration-admission.json \
+  --stability-report /path/to/stability-report.json \
+  --cycle-assembly /path/to/integration-cycle-resolved.json \
+  --disposition-ledger /path/to/commit-dispositions.jsonl
+
+prf-dev integration promote --repo /path/to/prf-jj-workspace \
+  --preflight-report /path/to/preflight-report.json --preflight-sha256 <sha256> \
+  --admission-record /path/to/integration-admission.json \
+  --cycle-assembly /path/to/integration-cycle-resolved.json \
+  --disposition-ledger /path/to/commit-dispositions.jsonl \
+  --record /path/to/promotion-record.json \
+  --repository-id protocol-robustness-framework \
+  --agent-trust-policy /path/to/agent-trust.json \
+  --agent-auth-state /path/to/agent-auth-state.json \
+  --agent-auth-response /path/to/agent-auth-response.json
+```
+
+This registry is coordination metadata, not a staging queue or an authority record. Registration
+does not verify evidence references against a repository, inspect working-copy dirtiness, admit a
+candidate to either staging lane, or qualify integration. Existing lane writers remain independent;
+the integration preflight and promotion gates remain authoritative. Adapters must independently
+resolve and verify every identity before using a registered candidate. Keep the registry in a
+trusted state location shared only by the operator/coordinator; it contains no private paths by
+default, but file permissions and backups are the caller's responsibility. A damaged journal fails
+closed rather than silently dropping entries.
+
 ```sh
 prf-dev integration audit-workspaces \
   --repo /path/to/prf-jj-workspace \
