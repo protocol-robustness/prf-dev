@@ -1,0 +1,21 @@
+{
+  "dependencies": [],
+  "evidence_refs": [
+    "/home/user/Code/prf-dev/evidence/integration-cycles/2026-11-29/trace-sync/review.md",
+    "/home/user/Code/prf-dev/evidence/integration-cycles/2026-11-29/trace-sync/qualification.md"
+  ],
+  "integration_base_commit": "a894acc2705cf67217f1228f02d138d9bab37663",
+  "integration_base_tree": "9b0bb3386ce34b14be5c16711e5f70ac779e69bd",
+  "issue_refs": [
+    "PRO-139"
+  ],
+  "lane": "interactive",
+  "lane_base_commit": "a894acc2705cf67217f1228f02d138d9bab37663",
+  "lane_base_tree": "9b0bb3386ce34b14be5c16711e5f70ac779e69bd",
+  "repository_id": "protocol-robustness-framework",
+  "schema": "prf-dev.candidate-submission.v1",
+  "scope": "Sew trace scenario classpath generation, source verification, and truthful manifest records",
+  "source_commit": "17fdae18bf471c976dd9c21b83e3a85e97651a82",
+  "source_tree": "c182fab70100675b9e7f8cb7cf2533b748cc5228",
+  "workspace_id": "agent-c-staging"
+}

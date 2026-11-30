@@ -1,0 +1,70 @@
+{
+  "ancestry": {
+    "interactive": "ahead",
+    "symphony": "behind"
+  },
+  "blockers": [
+    "dd957d2f4b6ad83fdf8bdc1e2b526a8f52669cf484ae6f45c590834717c601bf has no verified lane admission receipt"
+  ],
+  "candidates": [
+    {
+      "candidate": {
+        "dependencies": [],
+        "evidence_refs": [
+          "/home/user/Code/prf-dev/evidence/integration-cycles/2026-11-29/trace-sync/review.md",
+          "/home/user/Code/prf-dev/evidence/integration-cycles/2026-11-29/trace-sync/qualification.md"
+        ],
+        "integration_base_commit": "a894acc2705cf67217f1228f02d138d9bab37663",
+        "integration_base_tree": "9b0bb3386ce34b14be5c16711e5f70ac779e69bd",
+        "issue_refs": [
+          "PRO-139"
+        ],
+        "lane": "interactive",
+        "lane_base_commit": "a894acc2705cf67217f1228f02d138d9bab37663",
+        "lane_base_tree": "9b0bb3386ce34b14be5c16711e5f70ac779e69bd",
+        "repository_id": "protocol-robustness-framework",
+        "schema": "prf-dev.candidate-submission.v1",
+        "scope": "Sew trace scenario classpath generation, source verification, and truthful manifest records",
+        "source_commit": "17fdae18bf471c976dd9c21b83e3a85e97651a82",
+        "source_tree": "c182fab70100675b9e7f8cb7cf2533b748cc5228",
+        "workspace_id": "agent-c-staging"
+      },
+      "candidate_id": "dd957d2f4b6ad83fdf8bdc1e2b526a8f52669cf484ae6f45c590834717c601bf",
+      "previous_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "record_digest": "3b40f8e961f556ca785aa967821d6843ec14db15153fbcdc5c536e89f75617e5",
+      "recorded_at": 1795994122,
+      "schema": "prf-dev.candidate-registry-entry.v1",
+      "seq": 1
+    }
+  ],
+  "claim_boundary": "read-only readiness plan; does not assemble, qualify, review, admit, promote, or synchronize agents",
+  "disposition_ledger_sha256": "ad2ec38b3f1e23fa2541d93cb3952535af78228e786c824a2f77edbe17c7ce74",
+  "next_step": null,
+  "replay_plan": [],
+  "schema": "prf-dev.integration-cycle-plan.v1",
+  "selected_candidate_ids": [
+    "dd957d2f4b6ad83fdf8bdc1e2b526a8f52669cf484ae6f45c590834717c601bf"
+  ],
+  "selected_commits": {
+    "interactive": [],
+    "symphony": []
+  },
+  "snapshots": {
+    "integration": {
+      "commit": "17fdae18bf471c976dd9c21b83e3a85e97651a82",
+      "ref": "integration",
+      "tree": "c182fab70100675b9e7f8cb7cf2533b748cc5228"
+    },
+    "interactive": {
+      "commit": "4617aa8635c5a74b4f0c2da253058e7b7422dbf1",
+      "ref": "agent-c-staging",
+      "tree": "3ffadf960ecd884487dfa31c2d31726008aa8f47"
+    },
+    "symphony": {
+      "commit": "c5f03ac66d84aa46ac856b6b511d80e32d90b473",
+      "ref": "symphony-staging",
+      "tree": "2e0480f57b143156db2e34ea4225a4351cfc114b"
+    }
+  },
+  "status": "blocked"
+}
