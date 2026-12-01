@@ -112,6 +112,35 @@ class RoutineAttestationTests(unittest.TestCase):
         self.assertEqual(0, cli_result.returncode, cli_result.stderr)
         self.assertEqual("verified", json.loads(cli_result.stdout)["status"])
 
+    def test_signed_exact_tree_execution_waiver(self):
+        evidence = self.root / "host-backstop.md"
+        evidence.write_text("BACKSTOP FAST PASSED on the exact candidate tree; isolated runner waived by owner approval.\n")
+        staged = self.repo.resolve("staging")
+        tree = self.repo.tree(staged)
+        waiver = {
+            "schema": "prf-dev.routine-execution-waiver.v1",
+            "reason": "Owner-approved one-time waiver of isolated execution; host pass evidence retained.",
+            "candidate_commit": self.candidate,
+            "candidate_tree": self.repo.tree(self.candidate),
+            "staging_commit": staged,
+            "staging_tree": tree,
+            "evidence_ref": str(evidence),
+            "evidence_sha256": hashlib.sha256(evidence.read_bytes()).hexdigest(),
+        }
+        waiver_stage = self.root / "waiver-stage.json"
+        routine.staging(self.repo, self.submission, self.review, staging_base_ref="test-base", staged_ref="staging",
+            principal="stager", key=self.keys["stager"], execution_receipts=[], execution_waiver=waiver,
+            trust_path=self.policy, output=waiver_stage)
+        verified = routine.verify(self.repo, self.submission, self.review, waiver_stage,
+            trust_path=self.policy, repository_id="fixture", issue="PRO-106",
+            source_ref="candidate", target_ref="staging")
+        self.assertEqual("verified", verified["status"])
+        evidence.write_text("changed after signature\n")
+        with self.assertRaisesRegex(routine.RoutineError, "digest"):
+            routine.verify(self.repo, self.submission, self.review, waiver_stage,
+                trust_path=self.policy, repository_id="fixture", issue="PRO-106",
+                source_ref="candidate", target_ref="staging")
+
     def test_swapped_issue_and_wrong_key_policy_fail(self):
         with self.assertRaisesRegex(routine.RoutineError, "issue"):
             self.verify(issue="PRO-999")

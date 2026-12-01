@@ -39,6 +39,10 @@
     },
     "staging": {
       "type": "object", "additionalProperties": false,
+      "oneOf": [
+        {"properties": {"execution_receipts": {"minItems": 1}}},
+        {"required": ["execution_waiver"], "properties": {"execution_receipts": {"maxItems": 0}}}
+      ],
       "required": ["schema", "issue", "repository_id", "submission_digest", "trust_policy_root", "review_digest", "source_commit", "source_tree", "staged_successor_commit", "staged_successor_tree", "staging_base_commit", "staging_result_commit", "staging_result_tree", "included_commits", "execution_receipts", "created_at", "signature"],
       "properties": {
         "schema": {"const": "prf-dev.routine-staging-receipt.v1"}, "issue": {"type": "string"}, "repository_id": {"type": "string"},
@@ -49,11 +53,17 @@
         "staging_base_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"}, "staging_result_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
         "staging_result_tree": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
         "included_commits": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "^[0-9a-f]{40}$"}},
-        "execution_receipts": {"type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": false,
+        "execution_receipts": {"type": "array", "minItems": 0, "items": {"type": "object", "additionalProperties": false,
           "required": ["command", "status", "tree", "ref", "sha256"],
           "properties": {"command": {"type": "string", "minLength": 1}, "status": {"const": "passed"},
             "tree": {"type": "string", "pattern": "^[0-9a-f]{40}$"}, "ref": {"type": "string", "minLength": 1},
             "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}},
+        "execution_waiver": {"type": "object", "additionalProperties": false,
+          "required": ["schema", "reason", "candidate_commit", "candidate_tree", "staging_commit", "staging_tree", "evidence_ref", "evidence_sha256"],
+          "properties": {"schema": {"const": "prf-dev.routine-execution-waiver.v1"}, "reason": {"type": "string", "minLength": 1},
+            "candidate_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"}, "candidate_tree": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+            "staging_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"}, "staging_tree": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+            "evidence_ref": {"type": "string", "minLength": 1}, "evidence_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}},
         "created_at": {"type": "string", "format": "date-time"}, "signature": {"$ref": "#/$defs/signature"}
       }
     }

@@ -140,7 +140,8 @@ def review(submission_path: Path, *, verdict: str, principal: str, key: Path, ev
 
 
 def staging(repo: JJRepository, submission_path: Path, review_path: Path, *, staging_base_ref: str,
-            staged_ref: str, principal: str, key: Path, execution_receipts: list[dict], trust_path: Path, output: Path) -> dict:
+            staged_ref: str, principal: str, key: Path, execution_receipts: list[dict], trust_path: Path,
+            output: Path, execution_waiver: dict | None = None) -> dict:
     submitted, reviewed = _read(submission_path), _read(review_path)
     if reviewed.get("verdict") != "approved" or reviewed.get("submission_digest") != _digest(submitted):
         raise RoutineError("staging requires approval bound to the exact submission")
@@ -164,7 +165,12 @@ def staging(repo: JJRepository, submission_path: Path, review_path: Path, *, sta
     if not successor:
         raise RoutineError("staging does not include a same-tree successor for the reviewed candidate")
     staging_tree = repo.tree(staged)
-    _verify_execution_receipts(execution_receipts, {source_tree, staging_tree}, output.parent)
+    if execution_waiver is None:
+        _verify_execution_receipts(execution_receipts, {source_tree, staging_tree}, output.parent)
+    else:
+        if execution_receipts:
+            raise RoutineError("staging cannot combine execution receipts with an execution waiver")
+        _verify_execution_waiver(execution_waiver, source, source_tree, staged, staging_tree, output.parent)
     _, trust_root = _policy(trust_path)
     if submitted.get("trust_policy_root") != trust_root or reviewed.get("trust_policy_root") != trust_root:
         raise RoutineError("submission/review trust policy differs from staging policy")
@@ -177,7 +183,29 @@ def staging(repo: JJRepository, submission_path: Path, review_path: Path, *, sta
               "staging_result_commit": staged, "staging_result_tree": staging_tree,
               "included_commits": included, "execution_receipts": execution_receipts,
               "created_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")}
+    if execution_waiver is not None:
+        record["execution_waiver"] = execution_waiver
     return _signed(record, role="routine-stager", principal=principal, key=key, output=output)
+
+
+def _verify_execution_waiver(waiver: Any, source_commit: str, source_tree: str,
+                             staging_commit: str, staging_tree: str, base: Path) -> None:
+    required = {"schema", "reason", "candidate_commit", "candidate_tree", "staging_commit",
+                "staging_tree", "evidence_ref", "evidence_sha256"}
+    if not isinstance(waiver, dict) or set(waiver) != required or waiver.get("schema") != "prf-dev.routine-execution-waiver.v1":
+        raise RoutineError("execution waiver is malformed")
+    if (waiver.get("candidate_commit") != source_commit or waiver.get("candidate_tree") != source_tree
+            or waiver.get("staging_commit") != staging_commit or waiver.get("staging_tree") != staging_tree):
+        raise RoutineError("execution waiver does not bind the exact candidate and staging commits/trees")
+    if not isinstance(waiver.get("reason"), str) or not waiver["reason"].strip():
+        raise RoutineError("execution waiver requires a non-empty exception reason")
+    if not isinstance(waiver.get("evidence_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", waiver["evidence_sha256"]):
+        raise RoutineError("execution waiver evidence digest is malformed")
+    ref = Path(waiver.get("evidence_ref", "")).expanduser()
+    if not ref.is_absolute():
+        ref = base / ref
+    if ref.is_symlink() or not ref.is_file() or hashlib.sha256(ref.read_bytes()).hexdigest() != waiver["evidence_sha256"]:
+        raise RoutineError("execution waiver evidence is missing or its digest does not match")
 
 
 def _verify_signature(record: dict, path: Path, trust: dict, role: str) -> str:
@@ -373,11 +401,19 @@ def verify(repo: JJRepository, submission_path: Path, review_path: Path, staging
         _verify_signature(record, path, trust, expected)
     _verify_evidence(submission_record, submission_path)
     _verify_evidence(review_record, review_path)
-    _verify_execution_receipts(
-        staging_record.get("execution_receipts"),
-        {submission_record.get("candidate_tree", ""), staging_record.get("staging_result_tree", "")},
-        staging_path.parent,
-    )
+    waiver = staging_record.get("execution_waiver")
+    if waiver is None:
+        _verify_execution_receipts(
+            staging_record.get("execution_receipts"),
+            {submission_record.get("candidate_tree", ""), staging_record.get("staging_result_tree", "")},
+            staging_path.parent,
+        )
+    else:
+        if staging_record.get("execution_receipts"):
+            raise RoutineError("staging receipt cannot combine execution receipts with an execution waiver")
+        _verify_execution_waiver(waiver, staging_record.get("source_commit", ""),
+            staging_record.get("source_tree", ""), staging_record.get("staging_result_commit", ""),
+            staging_record.get("staging_result_tree", ""), staging_path.parent)
     if any(item.get("repository_id") != repository_id for item in (submission_record, review_record, staging_record)):
         raise RoutineError("record is outside the requested repository scope")
     if any(item.get("issue") != issue for item in (submission_record, review_record, staging_record)):

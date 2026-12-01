@@ -1338,14 +1338,18 @@ def cmd_routine_stage(args: argparse.Namespace) -> int:
     _check_routine_record(Path(args.review), "review")
     _check_schema(_load_json(Path(args.trust_policy)), "routine-trust-policy.v1.json")
     try:
-        receipts = json.loads(Path(args.execution_receipts).read_text(encoding="utf-8"))
+        receipts = json.loads(Path(args.execution_receipts).read_text(encoding="utf-8")) if args.execution_receipts else []
+        waiver = json.loads(Path(args.execution_waiver).read_text(encoding="utf-8")) if args.execution_waiver else None
     except (OSError, json.JSONDecodeError) as exc:
-        raise PrfDevError("--execution-receipts must be a JSON array of digest-bound execution receipts") from exc
+        raise PrfDevError("execution evidence must be valid JSON") from exc
     if not isinstance(receipts, list):
         raise PrfDevError("--execution-receipts must be a JSON array of digest-bound execution receipts")
+    if waiver is not None and not isinstance(waiver, dict):
+        raise PrfDevError("--execution-waiver must be a JSON object")
     value = routine_staging(JJRepository(args.repo), Path(args.submission), Path(args.review),
         staging_base_ref=args.staging_base_ref, staged_ref=args.staged_ref, principal=args.signer,
-        key=Path(args.key), execution_receipts=receipts, trust_path=Path(args.trust_policy), output=Path(args.output))
+        key=Path(args.key), execution_receipts=receipts, execution_waiver=waiver,
+        trust_path=Path(args.trust_policy), output=Path(args.output))
     print(json.dumps(value, indent=2, sort_keys=True))
     return 0
 
@@ -2147,8 +2151,10 @@ def build_parser() -> argparse.ArgumentParser:
         review_cmd.add_argument("--" + name, required=True)
     review_cmd.set_defaults(func=cmd_routine_review)
     stage_cmd = rs.add_parser("stage")
-    for name in ("repo", "submission", "review", "staging-base-ref", "staged-ref", "signer", "key", "execution-receipts", "trust-policy", "output"):
+    for name in ("repo", "submission", "review", "staging-base-ref", "staged-ref", "signer", "key", "trust-policy", "output"):
         stage_cmd.add_argument("--" + name, required=True)
+    stage_cmd.add_argument("--execution-receipts", help="JSON array of digest-bound isolated execution receipts")
+    stage_cmd.add_argument("--execution-waiver", help="signed exception evidence for a specifically authorized qualification waiver")
     stage_cmd.set_defaults(func=cmd_routine_stage)
     verify_cmd = rs.add_parser("verify")
     for name in ("repo", "repository-id", "issue", "candidate-ref", "staging-ref", "submission", "review", "staging-receipt", "trust-policy"):
