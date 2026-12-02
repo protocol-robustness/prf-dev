@@ -1,6 +1,7 @@
 {
   "schema": "prf-dev-repository-catalog.v1",
   "repositories": {
+    "prf-dev": {"remote": "https://github.com/protocol-robustness/prf-dev.git", "authority": "workspace snapshots and cross-repository provenance tooling", "profile": "core"},
     "protocol-robustness-framework": {"remote": "https://github.com/protocol-robustness/protocol-robustness-framework.git", "authority": "PRF protocols, simulations, and canonical evidence rules", "profile": "core"},
     "prf-sew-model-extensions": {"remote": "https://github.com/Sew-Protocol/prf-sew-model-extensions.git", "authority": "Sew model and runner adapters over PRF-owned runtime packages", "profile": "core"},
     "prf-notebooks": {"remote": "https://github.com/protocol-robustness/prf-notebooks.git", "authority": "Clerk notebook registry, dependency setup, and hosting", "profile": "core"},

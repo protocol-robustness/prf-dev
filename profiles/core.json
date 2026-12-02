@@ -13,6 +13,7 @@
     {"executable": "podman", "required": false}
   ],
   "repository_contracts": {
+    "prf-dev": ["pyproject.toml"],
     "protocol-robustness-framework": ["deps.edn"],
     "prf-sew-model-extensions": ["deps.edn"],
     "prf-notebooks": ["deps.edn"]
