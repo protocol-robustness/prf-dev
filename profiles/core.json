@@ -12,7 +12,11 @@
     {"executable": "docker", "required": false},
     {"executable": "podman", "required": false}
   ],
-  "repository_contracts": {"protocol-robustness-framework": ["deps.edn"]},
+  "repository_contracts": {
+    "protocol-robustness-framework": ["deps.edn"],
+    "prf-sew-model-extensions": ["deps.edn"],
+    "prf-notebooks": ["deps.edn"]
+  },
   "optional_repository_contracts": {
     "symphony": ["elixir/mise.toml", "elixir/mix.lock"],
     "protocol-deployments": ["package.json", "package-lock.json"]
