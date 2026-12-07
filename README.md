@@ -39,6 +39,8 @@ Configuration, state and cache follow XDG locations: `$XDG_CONFIG_HOME/prf-dev`,
 
 See [ownership](docs/ownership.md), [environment profiles](docs/environment.md), [workflows](docs/workflows.md), [staging-to-integration promotion](workflows/integration/README.md), [routine signing policy](docs/routine-signing.md), [repair evidence](docs/repairs.md), and the [JJ + Symphony engineering recommendations](docs/agent-engineering-jj.md). The latter is guidance informed by a dated inspection; it does not certify deployed host controls.
 
+Development modes and the developer merge lane (bookmark plus dedicated workspace) are documented in [development modes](docs/development-modes.md) and [staging-to-integration promotion](workflows/integration/README.md). New local configurations default to developer mode. The policy keeps development merging, technical qualification, independent review, researcher acceptance, and release authorization as separate properties.
+
 `prf-dev candidate` provides a shared inventory and read-only integration-train planner for exact
 interactive/JJQ and Symphony submissions. It can bind existing lane receipts, check dependency and
 ancestry closure across both staging refs, and assemble the pinned histories in a disposable JJ

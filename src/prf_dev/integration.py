@@ -103,6 +103,8 @@ class JJRepository:
         return values
 
     def is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        if not _HEX40.fullmatch(ancestor) or not _HEX40.fullmatch(descendant):
+            raise IntegrationError("ancestry checks require full, resolved commit IDs")
         output = self.jj("log", "--no-graph", "-r", f"({ancestor}) & ancestors({descendant})", "-T", 'commit_id ++ "\\n"')
         values = output.splitlines()
         if any(not _HEX40.fullmatch(value) for value in values) or len(values) > 1:
@@ -241,6 +243,13 @@ class JJRepository:
 
     def move_bookmark(self, name: str, expected_old: str, commit: str) -> None:
         self.jj("bookmark", "move", name, "--from", expected_old, "--to", commit)
+
+    def bookmark_exists(self, name: str) -> bool:
+        names = self.jj("bookmark", "list", "-T", 'name ++ "\\n"').splitlines()
+        return name in names
+
+    def create_bookmark(self, name: str, commit: str) -> None:
+        self.jj("bookmark", "create", name, "--revision", commit)
 
     def op_exists(self, operation_id: str) -> bool:
         output = self.jj("op", "log", "--no-graph", "-T", "id ++ \"\\n\"")
@@ -818,6 +827,173 @@ def _repo_lock(repo: JJRepository) -> Path:
     else:
         store = pointer.resolve()
     return store.parent / f".{store.name}.integration-promotion.lock"
+
+
+def developer_merge(repo: JJRepository, source_ref: str, record_dir: str | Path,
+                    *, target_ref: str = "integration-dev", skip_qualification: bool = False,
+                    developer_override: bool = False, reason: str = "incremental-development",
+                    workspace_path: str | Path | None = None) -> dict[str, Any]:
+    """Fast-forward the unqualified development bookmark and retain a local receipt."""
+    if target_ref != "integration-dev":
+        raise IntegrationError("developer merges may target only integration-dev")
+    if not skip_qualification or not developer_override:
+        raise IntegrationError("developer merge requires --skip-qualification and --developer-override")
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
+        raise IntegrationError("developer override reason must contain 1 to 500 characters")
+    if workspace_path is None:
+        raise IntegrationError("a dedicated integration-dev workspace path is required")
+    dev_workspace = Path(workspace_path).expanduser().resolve()
+    if dev_workspace == repo.root or repo.root in dev_workspace.parents:
+        raise IntegrationError("integration-dev workspace must be outside the source checkout")
+    lock_path = _repo_lock(repo)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise IntegrationError("another integration ref update holds the repository lock") from exc
+        source = repo.resolve(source_ref)
+        source_tree = repo.tree(source)
+        if repo.conflict(source):
+            raise IntegrationError("developer merge source contains conflicts")
+        integration = repo.resolve("integration")
+        created = not repo.bookmark_exists(target_ref)
+        workspace_exists = (dev_workspace / ".jj").exists()
+        if not workspace_exists and dev_workspace.exists():
+            raise IntegrationError("integration-dev workspace path exists but is not a JJ workspace; preserve it")
+        if workspace_exists:
+            dev_repo = JJRepository(dev_workspace)
+            source_store = (repo.root / ".jj" / "repo")
+            dev_store = (dev_workspace / ".jj" / "repo")
+            source_identity = ((source_store.parent / source_store.read_text(encoding="utf-8").strip()).resolve()
+                               if source_store.is_file() else source_store.resolve())
+            dev_identity = ((dev_store.parent / dev_store.read_text(encoding="utf-8").strip()).resolve()
+                            if dev_store.is_file() else dev_store.resolve())
+            if source_identity != dev_identity:
+                raise IntegrationError("integration-dev workspace belongs to a different JJ repository")
+        elif not workspace_exists:
+            status = subprocess.run(["jj", "-R", str(repo.root), "status"], cwd=repo.root,
+                                    text=True, capture_output=True, check=False)
+            if status.returncode or "The working copy has no changes." not in status.stdout:
+                raise IntegrationError("source JJ workspace must be clean before creating integration-dev workspace")
+        if created:
+            if not repo.is_ancestor(integration, source):
+                raise IntegrationError("initial integration-dev source must descend from integration")
+            repo.create_bookmark(target_ref, integration)
+            target = integration
+        else:
+            target = repo.resolve(target_ref)
+        destination = Path(record_dir).expanduser().resolve() / f"{source}.v2.json"
+        if destination.exists():
+            try:
+                prior = json.loads(destination.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise IntegrationError("existing developer merge record is unreadable; preserve it") from exc
+            prior_merge_commit = prior.get("merge_commit")
+            if (prior.get("schema") != "prf-dev.developer-merge.v2"
+                    or prior.get("source_commit") != source
+                    or prior.get("source_tree") != source_tree
+                    or prior.get("target_ref") != target_ref
+                    or not isinstance(prior_merge_commit, str)
+                    or not _HEX40.fullmatch(prior_merge_commit)
+                    or not repo.is_ancestor(prior_merge_commit, target)):
+                raise IntegrationError("developer merge record path already contains different evidence")
+            prior["record"] = str(destination)
+            return prior
+        if workspace_exists:
+            status = subprocess.run(["jj", "-R", str(dev_workspace), "status"], cwd=dev_workspace,
+                                    text=True, capture_output=True, check=False)
+            if status.returncode:
+                raise IntegrationError("could not inspect the integration-dev workspace")
+            workspace_commit = dev_repo.resolve("@")
+            workspace_parents = repo.parents(workspace_commit)
+            pending_merge = set(workspace_parents) == {target, source}
+            if "The working copy has no changes." not in status.stdout and not pending_merge:
+                raise IntegrationError("integration-dev workspace has uncommitted work; preserve or commit it before merging")
+            if workspace_commit not in {target, source} and not pending_merge:
+                if (not dev_repo.is_empty(workspace_commit)
+                        or any(not repo.is_ancestor(parent, target) for parent in workspace_parents)):
+                    raise IntegrationError("integration-dev workspace has committed work outside the current lane tip; preserve or merge it first")
+                reset = subprocess.run(["jj", "-R", str(dev_workspace), "edit", target], cwd=dev_workspace,
+                                       text=True, capture_output=True, check=False)
+                if reset.returncode:
+                    raise IntegrationError("could not align the empty integration-dev workspace with its bookmark: "
+                                           + (reset.stderr.strip() or reset.stdout.strip()))
+        if not workspace_exists:
+            added = subprocess.run(["jj", "-R", str(repo.root), "workspace", "add", "--name", "integration-dev",
+                                    "--revision", target, str(dev_workspace)], cwd=repo.root,
+                                   text=True, capture_output=True, check=False)
+            if added.returncode:
+                raise IntegrationError("could not create integration-dev JJ workspace: "
+                                       + (added.stderr.strip() or added.stdout.strip()))
+            dev_repo = JJRepository(dev_workspace)
+            workspace_exists = True
+        merge_commit = None
+        if target == source or repo.is_ancestor(source, target):
+            result = target
+            outcome = "already-integrated"
+        elif repo.is_ancestor(target, source):
+            result = source
+            outcome = "merged-fast-forward"
+        else:
+            bases = repo.merge_bases(target, source)
+            if len(bases) != 1:
+                raise IntegrationError("source and integration-dev must have one unambiguous shared ancestor")
+            workspace_commit = dev_repo.resolve("@")
+            parents = repo.parents(workspace_commit)
+            if set(parents) == {target, source}:
+                merge_commit = workspace_commit
+            else:
+                description = f"Merge {source[:12]} into integration-dev"
+                merged = subprocess.run(["jj", "-R", str(dev_workspace), "new", target, source,
+                                         "--message", description], cwd=dev_workspace,
+                                        text=True, capture_output=True, check=False)
+                if merged.returncode:
+                    raise IntegrationError("could not create the integration-dev merge: "
+                                           + (merged.stderr.strip() or merged.stdout.strip()))
+                merge_commit = dev_repo.resolve("@")
+            if dev_repo.conflict(merge_commit):
+                return {"schema": "prf-dev.developer-merge.v2", "status": "conflicted",
+                        "target_ref": target_ref, "target_commit": target, "source_commit": source,
+                        "merge_commit": merge_commit, "workspace": str(dev_workspace),
+                        "next_step": "resolve conflicts in the integration-dev workspace, then rerun the same prf-dev merge command"}
+            result = merge_commit
+            outcome = "merged"
+        if result != target:
+            repo.move_bookmark(target_ref, target, result)
+        if dev_repo.resolve("@") != result:
+            selected = subprocess.run(["jj", "-R", str(dev_workspace), "edit", result], cwd=dev_workspace,
+                                      text=True, capture_output=True, check=False)
+            if selected.returncode:
+                raise IntegrationError("integration-dev advanced, but its workspace could not be moved to the merge result: "
+                                       + (selected.stderr.strip() or selected.stdout.strip()))
+        next_change = subprocess.run(["jj", "-R", str(dev_workspace), "new", result, "--message",
+                                      "Continue integration-dev"], cwd=dev_workspace,
+                                     text=True, capture_output=True, check=False)
+        if next_change.returncode:
+            raise IntegrationError("integration-dev merged, but could not create its next working change: "
+                                   + (next_change.stderr.strip() or next_change.stdout.strip()))
+        operation_id = repo.operation_id()
+        record = {
+            "schema": "prf-dev.developer-merge.v2", "status": outcome,
+            "mode": "developer", "repository": str(repo.root),
+            "target_ref": target_ref, "target_before": target,
+            "source_ref": source_ref, "source_commit": source, "source_tree": source_tree,
+            "merge_commit": result, "merge_tree": repo.tree(result),
+            "merge_parents": repo.parents(result),
+            "workspace": str(dev_workspace),
+            "created_integration_dev": created, "qualification": "deferred",
+            "qualification_deferral": {"authorized": True, "authorized_by": "repository-owner",
+                                       "reason": reason.strip()},
+            "developer_override": True,
+            "independent_review": "not-performed", "authorized_by": "repository-owner",
+            "reason": reason.strip(), "jj_operation_id": operation_id,
+            "claim_boundary": "local developer-mode override record; not authenticated identity, technical qualification, independent review, acceptance, ratification, or release authorization"
+        }
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _write_json_exclusive(destination, record)
+        record["record"] = str(destination)
+        return record
 
 
 def _fsync_directory(path: Path) -> None:

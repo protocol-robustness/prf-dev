@@ -1,0 +1,44 @@
+{
+  "schema": "prf-dev.development-mode-policy.v1",
+  "policy_id": "prf-dev-development-modes-v1",
+  "default_mode": "developer",
+  "modes": {
+    "developer": {
+      "purpose": "owner-directed development, including coding agents working under the owner's direction",
+      "review": "optional",
+      "qualification": "may be deferred during development; required before qualified integration promotion",
+      "developer_override": true,
+      "development_boundary": "integration-dev bookmark with a dedicated JJ workspace",
+      "deferral_flag": "--skip-qualification",
+      "override_flag": "--developer-override",
+      "override_record": "automatically generated and bound to exact source commit and tree",
+      "override_reason_required": true,
+      "independent_acceptance": false,
+      "production_gates": "preserved"
+    },
+    "collaborative": {
+      "purpose": "work by multiple independent developers",
+      "review": "required",
+      "qualification": "scoped and required by promotion policy",
+      "developer_override": false,
+      "independent_acceptance": false,
+      "production_gates": "preserved"
+    },
+    "autonomous": {
+      "purpose": "automated development and promotion without routine human supervision",
+      "review": "independent and required",
+      "qualification": "evidence-bound and required by admission policy",
+      "developer_override": false,
+      "independent_acceptance": false,
+      "production_gates": "preserved"
+    }
+  },
+  "assurance_properties_are_separate": [
+    "merged",
+    "technically_qualified",
+    "independently_reviewed",
+    "researcher_accepted",
+    "release_authorized"
+  ],
+  "claim_boundary": "Selecting developer mode does not qualify, independently review, accept, ratify, or authorize release of a revision; existing integration promotion and production gates remain in force."
+}

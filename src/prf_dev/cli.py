@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import re
 
-from prf_dev.integration import IntegrationError, JJRepository, audit_workspaces as integration_audit_workspaces, check_staging_stability as integration_check_staging_stability, staging_stability_snapshot as integration_staging_stability_snapshot, preflight as integration_preflight, promote as integration_promote, verify as integration_verify, trigger as integration_trigger, sync_main as integration_sync_main
+from prf_dev.integration import IntegrationError, JJRepository, audit_workspaces as integration_audit_workspaces, check_staging_stability as integration_check_staging_stability, staging_stability_snapshot as integration_staging_stability_snapshot, preflight as integration_preflight, promote as integration_promote, verify as integration_verify, trigger as integration_trigger, sync_main as integration_sync_main, developer_merge as integration_developer_merge
 from prf_dev.routine import RoutineError, submission as routine_submission, review as routine_review, staging as routine_staging, verify as routine_verify
 from prf_dev.agent_auth import AgentAuthError, issue_challenge as issue_agent_challenge, verify_response as verify_agent_response
 from prf_dev.candidates import (CandidateRegistryError, register as register_candidate, list_candidates,
@@ -190,6 +190,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     content = f'''# Local paths only. Verification and integration policy is versioned in prf-dev.
 workspace_root = {json.dumps(workspace)}
 trust_policy = ""
+development_mode = "developer"
 
 [repositories]
 # Add absolute checkout paths as needed, for example:
@@ -204,6 +205,57 @@ trust_policy = ""
         os.fsync(stream.fileno())
     print(target)
     return 0
+
+
+def _development_mode_policy() -> dict:
+    try:
+        value = json.loads((POLICY_DIR / "development-mode-policy.v1.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PrfDevError("development mode policy is unavailable or invalid") from exc
+    if value.get("schema") != "prf-dev.development-mode-policy.v1":
+        raise PrfDevError("unsupported development mode policy")
+    return value
+
+
+def cmd_mode(args: argparse.Namespace) -> int:
+    policy = _development_mode_policy()
+    config = load_config(required=False)
+    current = config.get("development_mode", policy["default_mode"])
+    if current not in policy["modes"]:
+        raise PrfDevError(f"unknown configured development mode: {current}")
+    if args.mode_command == "set":
+        path = config_path()
+        if not path.is_file():
+            raise PrfDevError("local config is missing; run `prf-dev init` first")
+        content = path.read_text(encoding="utf-8")
+        setting = f"development_mode = {json.dumps(args.mode)}"
+        if re.search(r"(?m)^development_mode\s*=.*$", content):
+            content = re.sub(r"(?m)^development_mode\s*=.*$", setting, content, count=1)
+        else:
+            content = content.rstrip() + "\n" + setting + "\n"
+        path.write_text(content, encoding="utf-8")
+        current = args.mode
+    print(json.dumps({"schema": policy["schema"], "policy_id": policy["policy_id"],
+                      "mode": current, "settings": policy["modes"][current],
+                      "claim_boundary": policy["claim_boundary"]}, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_developer_merge(args: argparse.Namespace) -> int:
+    config = load_config(required=False)
+    selected_mode = config.get("development_mode", "developer")
+    if selected_mode != "developer":
+        raise PrfDevError("`prf-dev merge` is available only in developer mode; select it with `prf-dev mode set developer`")
+    repo = JJRepository(args.repo)
+    repo_key = hashlib.sha256(str(repo.root).encode()).hexdigest()[:16]
+    record_dir = state_root() / "developer-merges" / repo_key
+    dev_workspace = (Path(args.workspace).expanduser() if args.workspace
+                     else Path("/home/user/Code/.workspaces/integration-dev"))
+    result = integration_developer_merge(repo, args.source_ref, record_dir,
+        skip_qualification=args.skip_qualification, developer_override=args.developer_override,
+        reason=args.reason, workspace_path=dev_workspace)
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0 if result.get("status") != "conflicted" else 2
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -2003,6 +2055,24 @@ def build_parser() -> argparse.ArgumentParser:
     init = sub.add_parser("init", help="create private local configuration and XDG state/cache directories")
     init.add_argument("--workspace-root")
     init.set_defaults(func=cmd_init)
+    mode = sub.add_parser("mode", help="inspect or select the local development policy mode")
+    mode_sub = mode.add_subparsers(dest="mode_command", required=True)
+    mode_show = mode_sub.add_parser("show", help="show the effective local development mode")
+    mode_show.set_defaults(func=cmd_mode)
+    mode_set = mode_sub.add_parser("set", help="select a policy mode for this local environment")
+    mode_set.add_argument("mode", choices=["developer", "collaborative", "autonomous"])
+    mode_set.set_defaults(func=cmd_mode)
+    dev_merge = sub.add_parser("merge", help="merge a candidate into integration-dev with explicit qualification deferral")
+    dev_merge.add_argument("--repo", required=True, help="PRF JJ workspace containing integration-dev and the source ref")
+    dev_merge.add_argument("--workspace", help="dedicated integration-dev workspace directory (default: /home/user/Code/.workspaces/integration-dev)")
+    dev_merge.add_argument("--source-ref", default="@", help="completed source commit/ref (default: current JJ working-copy commit)")
+    dev_merge.add_argument("--skip-qualification", action="store_true", required=True,
+                           help="explicitly defer qualification for this development merge")
+    dev_merge.add_argument("--developer-override", action="store_true", required=True,
+                           help="authorize this deferral under the local developer-mode policy")
+    dev_merge.add_argument("--reason", default="incremental-development",
+                           help="recorded reason for the developer-authorized deferral")
+    dev_merge.set_defaults(func=cmd_developer_merge)
     snapshot = sub.add_parser("snapshot", help="record exact cross-repository inputs")
     snapshot.add_argument("--profile", choices=["core", "evm", "proving"], default="core")
     snapshot.add_argument("--strict", action="store_true", help="reject missing or dirty source checkouts")

@@ -1,5 +1,28 @@
 # Staging-to-integration promotion
 
+## Developer fast merge
+
+In the local `developer` mode, `prf-dev merge --repo <JJ-workspace> --source-ref <ref>
+--skip-qualification --developer-override [--reason <reason>]` advances the development-only
+`integration-dev` bookmark without running qualification or independent review. Both explicit
+flags are required; the reason defaults to `incremental-development`.
+The command maintains both the `integration-dev` bookmark and a dedicated JJ workspace named
+`integration-dev` (by default `/home/user/Code/.workspaces/integration-dev`; override with
+`--workspace`). The first merge creates the bookmark from `integration` and creates this
+workspace. Each submission is merged with the current lane tip under the repository integration
+lock. Descendants fast-forward; sibling candidates create a JJ merge commit. The command rejects
+ambiguous ancestry. If the merge conflicts, it leaves the candidate in the `integration-dev`
+workspace and does not advance the bookmark; resolve the conflict there and rerun the same command
+to finalize the merge. On success it updates the workspace to the new tip, creates an empty working
+change for the next submission, and writes a revision-bound receipt under the local XDG state directory.
+The receipt records the deferral, owner authorization label, override reason, and independent review
+as not performed. It is a local process record, not an authenticated identity assertion.
+
+`integration-dev` is a development merge boundary only. It is not a qualified baseline and cannot
+be used as evidence for `integration`. To promote work, prepare a candidate from the qualified
+`integration` baseline and use the existing review, admission, qualification, preflight, and promote
+workflow below. Developer merge does not update `integration` or `main`.
+
 `prf-dev integration` is the narrow promotion boundary between an admitted staging candidate and the protected `integration` bookmark. It is separate from staging admission and publication. It never pushes `main`.
 
 ## Admission contract

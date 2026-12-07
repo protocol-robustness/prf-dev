@@ -21,6 +21,7 @@ policies/SHA256SUMS
 policies/repair-policy.json
 policies/verification-policy.json
 policies/workspace-policy.json
+policies/development-mode-policy.v1.json
 schemas/assessment.v1.json
 schemas/authorization.v1.json
 schemas/publication-authorization.v1.json
@@ -47,6 +48,7 @@ tests/fixtures/repair-signature-vector.v1.json
 tests/fixtures/repair-signature-vector.v1.sig
 tests/fixtures/README.md
 docs/environment.md
+docs/development-modes.md
 docs/ownership.md
 docs/repairs.md
 docs/routine-signing.md
