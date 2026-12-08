@@ -25,6 +25,29 @@ workflow below. Developer merge does not update `integration` or `main`.
 
 `prf-dev integration` is the narrow promotion boundary between an admitted staging candidate and the protected `integration` bookmark. It is separate from staging admission and publication. It never pushes `main`.
 
+## Mandatory promotion boundary check
+
+Before queueing or promoting work, inspect the live `integration`, `agent-c-staging`, and
+`symphony-staging` bookmarks in the authoritative JJ workspace. Record their full commit and tree
+IDs, then inspect the exact proposed assembled source against the pinned `integration` target. The
+unit to review and qualify is the complete ordered `integration..assembled-candidate` range and its
+final tree, not the latest issue commit, the most recent staging landing, or a candidate-only diff.
+Staging may contain older work: a review or fast check of the newest candidate does not approve,
+admit, or qualify its other ancestors for integration.
+
+Keep the states distinct in both commands and status reports: JJQ/Symphony queue acceptance is not
+staging admission; staging admission is not integration readiness; a successful lane check is not
+aggregate integration qualification; and integration promotion is not publication. Do not describe
+integration as advanced unless the protected `integration` bookmark and its promotion receipt
+confirm that result.
+
+If required full qualification fails or times out, stop before integration promotion. A known or
+reproducible infrastructure failure may be handled only through the existing authorized exception
+process: preserve the failed run, identify the exact omitted check and its impact, record the
+authorized disposition in the applicable admission evidence, and rerun preflight against that
+evidence. An operator request to continue, a passing fast check, or a partial standalone result does
+not by itself waive a required check. Never relabel a failed or incomplete run as passing.
+
 ## Admission contract
 
 Preflight consumes a `prf-dev.integration-admission.v2` JSON record (`schemas/integration-admission.v2.json`). It binds exact source/target commits and trees, the exact ordered included range, and digest-pinned review, staging, and validation evidence. The review artifact must conform to `schemas/integration-review.v1.json`; the aggregate staging artifact must conform to `schemas/staging-admission.v1.json`. Both artifacts must independently name the same source, target, trees, issue set, and complete ordered range as the admission record. Per-test receipts bind output evidence to the exact source tree; command names alone are insufficient. Evidence paths are relative to the admission record unless absolute; symlinks and digest mismatches fail closed. These records are interoperability evidence, not signatures. Review provenance remains procedural until authenticated admission is available.

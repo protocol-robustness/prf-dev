@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -10,6 +9,7 @@ import subprocess
 import time
 from typing import Any, Callable
 from prf_dev.dispositions import DispositionError, verify_cycle_ledger
+from prf_dev.persistence import acquire_exclusive_lock, atomic_write, fsync_directory
 
 
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
@@ -847,11 +847,11 @@ def developer_merge(repo: JJRepository, source_ref: str, record_dir: str | Path,
         raise IntegrationError("integration-dev workspace must be outside the source checkout")
     lock_path = _repo_lock(repo)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+b") as lock:
-        try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise IntegrationError("another integration ref update holds the repository lock") from exc
+    try:
+        lock_fd = acquire_exclusive_lock(lock_path, blocking=False)
+    except BlockingIOError as exc:
+        raise IntegrationError("another integration ref update holds the repository lock") from exc
+    with os.fdopen(lock_fd, "a+b"):
         source = repo.resolve(source_ref)
         source_tree = repo.tree(source)
         if repo.conflict(source):
@@ -997,36 +997,20 @@ def developer_merge(repo: JJRepository, source_ref: str, record_dir: str | Path,
 
 
 def _fsync_directory(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    fsync_directory(path)
 
 
 def _replace_json(path: Path, value: dict[str, Any]) -> None:
-    temp = path.with_name(path.name + ".tmp")
-    with temp.open("wb") as stream:
-        stream.write(_json_bytes(value))
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temp, path)
-    _fsync_directory(path.parent)
+    atomic_write(path, _json_bytes(value))
 
 
 def _write_json_exclusive(path: Path, value: dict[str, Any]) -> None:
     path = path.expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = _json_bytes(value)
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        atomic_write(path, _json_bytes(value), create_only=True)
     except FileExistsError as exc:
         raise IntegrationError("cannot create promotion record: path already exists") from exc
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(data)
-        stream.flush()
-        os.fsync(stream.fileno())
-    _fsync_directory(path.parent)
 
 
 def promote(repo: JJRepository, source_ref: str, target_ref: str, admission_path: str | Path,
@@ -1058,11 +1042,11 @@ def promote(repo: JJRepository, source_ref: str, target_ref: str, admission_path
 
     lock_path = _repo_lock(repo)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+b") as lock:
-        try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise IntegrationError("another integration promotion holds the repository lock") from exc
+    try:
+        lock_fd = acquire_exclusive_lock(lock_path, blocking=False)
+    except BlockingIOError as exc:
+        raise IntegrationError("another integration promotion holds the repository lock") from exc
+    with os.fdopen(lock_fd, "a+b"):
         fresh = preflight(repo, source_ref, target_ref, admission_path, staging_refs=staging_refs,
                           main_ref=main_ref or saved.get("main", {}).get("ref", "main@origin"),
                           allow_main_recovery=allow_main_recovery or saved.get("main_recovery", False),
@@ -1123,11 +1107,11 @@ def sync_main(repo: JJRepository, integration_ref: str = "integration",
     """Synchronize already-published main into integration by fast-forward only."""
     lock_path = _repo_lock(repo)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+b") as lock:
-        try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise IntegrationError("another integration promotion or synchronization holds the repository lock") from exc
+    try:
+        lock_fd = acquire_exclusive_lock(lock_path, blocking=False)
+    except BlockingIOError as exc:
+        raise IntegrationError("another integration promotion or synchronization holds the repository lock") from exc
+    with os.fdopen(lock_fd, "a+b"):
         repo.refresh_remote_bookmark(main_ref)
         integration = repo.resolve(integration_ref)
         main = repo.resolve(main_ref)

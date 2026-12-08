@@ -5,16 +5,15 @@ staging lane or qualify/promote an integration revision.
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import time
 from typing import Any
 
 from prf_dev.dispositions import latest_dispositions
+from prf_dev.persistence import append_fsynced, exclusive_lock
 
 
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
@@ -146,9 +145,7 @@ def register(path: str | Path, candidate: dict[str, Any], *, recorded_at: int | 
     if lock_path.is_symlink():
         raise CandidateRegistryError("candidate registry lock must not be a symlink")
     try:
-        with lock_path.open("a+b") as lock:
-            os.chmod(lock_path, 0o600)
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        with exclusive_lock(lock_path):
             records = _read(target)
             candidate_id = _digest(candidate)
             for row in records:
@@ -159,20 +156,7 @@ def register(path: str | Path, candidate: dict[str, Any], *, recorded_at: int | 
                         "candidate": candidate, "candidate_id": candidate_id,
                         "recorded_at": int(time.time()) if recorded_at is None else recorded_at}
             row = {**unsigned, "record_digest": _digest(unsigned)}
-            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
-            if not target.exists():
-                flags |= os.O_EXCL
-            fd = os.open(target, flags, 0o600)
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "ab") as stream:
-                stream.write(_canonical(row) + b"\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            directory_fd = os.open(target.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
+            append_fsynced(target, _canonical(row) + b"\n", create_only=not target.exists())
             return row
     except OSError as exc:
         raise CandidateRegistryError(f"cannot update candidate registry: {exc}") from exc
@@ -308,9 +292,7 @@ def register_lane_admission(registry_path: str | Path, repo: Any, *, candidate_i
     lock_path = target.with_name(target.name + ".lock")
     if lock_path.is_symlink():
         raise CandidateRegistryError("candidate admissions lock must not be a symlink")
-    with lock_path.open("a+b") as lock:
-        os.chmod(lock_path, 0o600)
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    with exclusive_lock(lock_path):
         previous_rows = _read_admissions(target)
         for prior in previous_rows:
             prior_admission = prior["admission"]
@@ -322,16 +304,7 @@ def register_lane_admission(registry_path: str | Path, repo: Any, *, candidate_i
                     "previous_digest": previous_rows[-1]["digest"] if previous_rows else "0" * 64,
                     "admission": admission}
         entry = {**unsigned, "digest": _digest(unsigned)}
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "ab") as stream:
-            stream.write(_canonical(entry) + b"\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        directory_fd = os.open(target.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        append_fsynced(target, _canonical(entry) + b"\n")
         return entry
 
 

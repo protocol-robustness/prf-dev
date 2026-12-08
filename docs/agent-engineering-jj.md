@@ -72,6 +72,8 @@ These observations describe inspected files and JJ state, not proof that every h
 ### Staging integrator — compose
 
 - Accept only reviewed candidates for the correct repository. Review the exact changes introduced against the current staging base, not just whether an earlier standalone candidate passed.
+- Before proposing integration promotion, inspect the current `integration` and both staging bookmarks in the authoritative workspace, then enumerate the complete ordered range from the pinned integration commit to the exact assembled candidate. A review of the latest candidate does not cover older staging ancestors. Keep queue, lane admission, aggregate qualification, integration promotion, and publication as separate states in reports.
+- A failed or incomplete required qualification blocks promotion. Continue only when the existing authorized exception process has recorded the failed check, its impact, and its explicit disposition in admission evidence, and the resulting evidence passes fresh preflight. A request to proceed or a passing fast check is not a qualification waiver.
 - Merge/rebase JJ revisions using the established staging flow; keep useful provenance. Resolve conflicts explicitly, record decisions and rerun affected tests after content or ancestry changes.
 - Verify that the eventual staged tree contains the intended candidate and does not silently omit previously accepted changes. Never infer this solely from a green linear status or a JJ change ID.
 - A completed issue may be Done when **staging acceptance** is the documented issue outcome; distinguish that from remote `main` publication. Keep stages clear without creating unnecessary Linear states.

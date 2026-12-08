@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify an exported tree matches the publication allowlist and has no obvious private material."""
 from pathlib import Path
+from pathlib import PurePosixPath
 import re
 import sys
 
@@ -8,7 +9,15 @@ root = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 allowlist = root / "PUBLICATION.allowlist"
 if not allowlist.is_file() or allowlist.is_symlink():
     raise SystemExit("missing or unsafe PUBLICATION.allowlist")
-allowed = {line.strip() for line in allowlist.read_text().splitlines() if line.strip() and not line.startswith("#")}
+entries = [line.strip() for line in allowlist.read_text().splitlines()
+           if line.strip() and not line.lstrip().startswith("#")]
+if len(entries) != len(set(entries)):
+    raise SystemExit("publication allowlist contains duplicate paths")
+for rel in entries:
+    path = PurePosixPath(rel)
+    if path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
+        raise SystemExit(f"unsafe publication allowlist path: {rel}")
+allowed = set(entries)
 actual = set()
 for path in root.rglob("*"):
     rel = path.relative_to(root).as_posix()

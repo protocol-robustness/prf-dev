@@ -16,16 +16,23 @@ from prf_dev.candidates import (CandidateRegistryError, register as register_can
                                 register_lane_admission, list_admissions,
                                 capture as capture_candidate)
 from prf_dev.dispositions import DispositionError, latest_dispositions, list_dispositions, record_disposition
+from prf_dev.persistence import atomic_write
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[2]
-_DATA_CANDIDATES = (ROOT, Path(sys.prefix) / "share" / "prf-dev")
-DATA_ROOT = next((candidate for candidate in _DATA_CANDIDATES if (candidate / "schemas").is_dir()), ROOT)
+_DATA_CANDIDATES = (ROOT, Path(sysconfig.get_path("data")) / "share" / "prf-dev",
+                    Path(sys.prefix) / "share" / "prf-dev",
+                    Path(__file__).resolve().parents[1] / "share" / "prf-dev")
+DATA_ROOT = next((candidate for candidate in _DATA_CANDIDATES
+                  if all((candidate / name).is_dir() for name in ("schemas", "profiles", "policies", "examples"))), None)
+if DATA_ROOT is None:
+    raise RuntimeError("prf-dev data files are missing; reinstall the package or use the source checkout")
 SCHEMA_DIR = DATA_ROOT / "schemas"
 PROFILE_DIR = DATA_ROOT / "profiles"
 POLICY_DIR = DATA_ROOT / "policies"
@@ -36,30 +43,8 @@ IMAGE_RE = re.compile(r"^[^@\s]+@sha256:[a-f0-9]{64}$")
 
 
 def _atomic_write_json(path: Path, value: dict, *, create_only: bool = False) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     data = (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
-    fd, temp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if create_only:
-            os.link(temp_name, path)
-            os.unlink(temp_name)
-        else:
-            os.replace(temp_name, path)
-        dir_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    finally:
-        try:
-            os.unlink(temp_name)
-        except FileNotFoundError:
-            pass
+    atomic_write(path, data, create_only=create_only)
 
 
 class PrfDevError(Exception):
@@ -233,7 +218,7 @@ def cmd_mode(args: argparse.Namespace) -> int:
             content = re.sub(r"(?m)^development_mode\s*=.*$", setting, content, count=1)
         else:
             content = content.rstrip() + "\n" + setting + "\n"
-        path.write_text(content, encoding="utf-8")
+        atomic_write(path, content.encode("utf-8"))
         current = args.mode
     print(json.dumps({"schema": policy["schema"], "policy_id": policy["policy_id"],
                       "mode": current, "settings": policy["modes"][current],
@@ -1935,40 +1920,23 @@ def cmd_candidate_cycle_record(args: argparse.Namespace) -> int:
     encoded = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode()
     current_ledger_sha256 = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":"),
         ensure_ascii=False).encode()).hexdigest()
-    fd, temp_name = tempfile.mkstemp(prefix=output.name + ".", suffix=".tmp", dir=output.parent)
     try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
+        atomic_write(output, encoded, create_only=True)
+    except FileExistsError:
         try:
-            os.link(temp_name, output)
-        except FileExistsError:
-            try:
-                existing = json.loads(output.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise PrfDevError("existing integration epoch is unreadable; preserve it") from exc
-            stable_existing = json.loads(json.dumps(existing))
-            stable_record = json.loads(json.dumps(record))
-            completed_ledger_digest = stable_existing.pop("disposition_ledger_sha256_after", None)
-            if completed_ledger_digest is not None and completed_ledger_digest != current_ledger_sha256:
-                raise PrfDevError("existing integration epoch completion digest does not match the current ledger")
-            if isinstance(stable_existing.get("promotion"), dict):
-                stable_existing["promotion"].pop("verification", None)
-            stable_record["promotion"].pop("verification", None)
-            if stable_existing != stable_record:
-                raise PrfDevError("existing integration epoch belongs to a different cycle")
-        dir_fd = os.open(output.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    finally:
-        try:
-            os.unlink(temp_name)
-        except FileNotFoundError:
-            pass
+            existing = json.loads(output.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise PrfDevError("existing integration epoch is unreadable; preserve it") from exc
+        stable_existing = json.loads(json.dumps(existing))
+        stable_record = json.loads(json.dumps(record))
+        completed_ledger_digest = stable_existing.pop("disposition_ledger_sha256_after", None)
+        if completed_ledger_digest is not None and completed_ledger_digest != current_ledger_sha256:
+            raise PrfDevError("existing integration epoch completion digest does not match the current ledger")
+        if isinstance(stable_existing.get("promotion"), dict):
+            stable_existing["promotion"].pop("verification", None)
+        stable_record["promotion"].pop("verification", None)
+        if stable_existing != stable_record:
+            raise PrfDevError("existing integration epoch belongs to a different cycle")
     # Append the ledger transitions after the immutable epoch exists. A retry
     # can safely resume here if interruption occurs partway through the loop.
     for source_commit, item in selected_sources.items():
@@ -1997,19 +1965,8 @@ def cmd_candidate_cycle_record(args: argparse.Namespace) -> int:
     final_record["disposition_ledger_sha256_after"] = final_digest
     # The final ledger digest is written as a separate completion marker so a
     # crash before this update is recoverable from the immutable epoch payload.
-    fd, temp_name = tempfile.mkstemp(prefix=output.name + ".", suffix=".complete.tmp", dir=output.parent)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        json.dump(final_record, stream, indent=2, sort_keys=True)
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temp_name, output)
-    dir_fd = os.open(output.parent, os.O_RDONLY)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
+    atomic_write(output, (json.dumps(final_record, indent=2, sort_keys=True) + "\n").encode(),
+                 suffix=".complete.tmp")
     print(json.dumps(record, indent=2, sort_keys=True))
     return 0
 

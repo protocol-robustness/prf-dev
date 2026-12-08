@@ -1,15 +1,14 @@
 """Digest-chained per-commit staging dispositions for integration cycles."""
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
-import tempfile
 import time
 from typing import Any
+
+from prf_dev.persistence import atomic_write, exclusive_lock
 
 
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
@@ -195,9 +194,7 @@ def record_disposition(path: str | Path, repo: Any, *, lane: str, commit: str, s
     if lock_path.is_symlink():
         raise DispositionError("disposition ledger lock must not be a symlink")
     try:
-        with lock_path.open("a+b") as lock:
-            os.chmod(lock_path, 0o600)
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        with exclusive_lock(lock_path):
             rows = _read(target)
             current = latest_dispositions(rows).get((lane, commit))
             if current:
@@ -220,25 +217,7 @@ def record_disposition(path: str | Path, repo: Any, *, lane: str, commit: str, s
                 "event": event, "recorded_at": int(time.time()) if recorded_at is None else recorded_at}
             row = {**unsigned, "digest": _digest(unsigned)}
             existing_bytes = target.read_bytes() if target.exists() else b""
-            fd, temp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
-            os.fchmod(fd, 0o600)
-            try:
-                with os.fdopen(fd, "wb") as stream:
-                    stream.write(existing_bytes)
-                    stream.write(_canonical(row) + b"\n")
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temp_name, target)
-            finally:
-                try:
-                    os.unlink(temp_name)
-                except FileNotFoundError:
-                    pass
-            dir_fd = os.open(target.parent, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+            atomic_write(target, existing_bytes + _canonical(row) + b"\n")
             return row
     except OSError as exc:
         raise DispositionError(f"cannot update disposition ledger: {exc}") from exc

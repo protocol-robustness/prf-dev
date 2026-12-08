@@ -12,6 +12,7 @@ src/prf_dev/routine.py
 src/prf_dev/agent_auth.py
 src/prf_dev/candidates.py
 src/prf_dev/dispositions.py
+src/prf_dev/persistence.py
 src/prf_dev/cli.py
 profiles/core.json
 profiles/evm.json

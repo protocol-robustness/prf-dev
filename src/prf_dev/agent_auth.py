@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import fcntl
 import hashlib
 import json
 import os
@@ -11,11 +10,11 @@ import secrets
 import shutil
 import stat
 import subprocess
-import tempfile
 import uuid
 from typing import Any
 
 from prf_dev.integration import JJRepository
+from prf_dev.persistence import acquire_exclusive_lock, atomic_write
 
 
 class AgentAuthError(Exception):
@@ -85,14 +84,9 @@ def _write_new(path: Path, data: bytes) -> None:
     path = path.expanduser()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        atomic_write(path, data, create_only=True)
     except FileExistsError as exc:
         raise AgentAuthError(f"refusing to overwrite existing file: {path}") from exc
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
     except OSError as exc:
         path.unlink(missing_ok=True)
         raise AgentAuthError(f"cannot write {path}: {exc}") from exc
@@ -192,9 +186,8 @@ def verify_response(repo: JJRepository, *, repository_id: str, workspace_id: str
         raise AgentAuthError("agent response must be a regular non-symlink file")
     lock_path = state_path.with_name(state_path.name + ".lock")
     _private_directory(lock_path.parent.resolve())
-    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    lock_fd = acquire_exclusive_lock(lock_path)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
         state = _read_json(state_path)
         if (set(state) != {"schema", "status", "policy_root", "payload"}
                 or state.get("schema") != "prf-dev.interactive-agent-challenge-state.v1"
@@ -247,22 +240,9 @@ def verify_response(repo: JJRepository, *, repository_id: str, workspace_id: str
 
         state["status"] = "consumed"
         state["consumed_at"] = _timestamp(dt.datetime.now(dt.timezone.utc))
-        fd, raw_temp = tempfile.mkstemp(prefix=state_path.name + ".", dir=state_path.parent)
-        temp_path = Path(raw_temp)
         try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(_canonical(state))
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temp_path, state_path)
-            directory_fd = os.open(state_path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
+            atomic_write(state_path, _canonical(state))
         except OSError as exc:
-            temp_path.unlink(missing_ok=True)
             raise AgentAuthError(f"could not consume challenge state: {exc}") from exc
         return {"schema": "prf-dev.interactive-agent-authentication.v1",
                 "status": "authenticated", "principal": workspace_id, "role": role,
@@ -273,5 +253,4 @@ def verify_response(repo: JJRepository, *, repository_id: str, workspace_id: str
                 "consumed_at": state["consumed_at"],
                 "claim_boundary": "the registered age identity decrypted a fresh scoped challenge; this does not identify a model or process and is not a signed durable attestation"}
     finally:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
