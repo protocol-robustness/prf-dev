@@ -234,8 +234,11 @@ def cmd_developer_merge(args: argparse.Namespace) -> int:
     repo = JJRepository(args.repo)
     repo_key = hashlib.sha256(str(repo.root).encode()).hexdigest()[:16]
     record_dir = state_root() / "developer-merges" / repo_key
+    workspace_parent = repo.root.parent
+    if workspace_parent.name == ".workspaces":
+        workspace_parent = workspace_parent.parent
     dev_workspace = (Path(args.workspace).expanduser() if args.workspace
-                     else Path("/home/user/Code/.workspaces/integration-dev"))
+                     else workspace_parent / ".workspaces" / "integration-dev")
     result = integration_developer_merge(repo, args.source_ref, record_dir,
         skip_qualification=args.skip_qualification, developer_override=args.developer_override,
         reason=args.reason, workspace_path=dev_workspace)
@@ -2021,7 +2024,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode_set.set_defaults(func=cmd_mode)
     dev_merge = sub.add_parser("merge", help="merge a candidate into integration-dev with explicit qualification deferral")
     dev_merge.add_argument("--repo", required=True, help="PRF JJ workspace containing integration-dev and the source ref")
-    dev_merge.add_argument("--workspace", help="dedicated integration-dev workspace directory (default: /home/user/Code/.workspaces/integration-dev)")
+    dev_merge.add_argument("--workspace", help="dedicated integration-dev workspace directory (default: sibling .workspaces/integration-dev)")
     dev_merge.add_argument("--source-ref", default="@", help="completed source commit/ref (default: current JJ working-copy commit)")
     dev_merge.add_argument("--skip-qualification", action="store_true", required=True,
                            help="explicitly defer qualification for this development merge")

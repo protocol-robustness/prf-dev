@@ -7,8 +7,9 @@ In the local `developer` mode, `prf-dev merge --repo <JJ-workspace> --source-ref
 `integration-dev` bookmark without running qualification or independent review. Both explicit
 flags are required; the reason defaults to `incremental-development`.
 The command maintains both the `integration-dev` bookmark and a dedicated JJ workspace named
-`integration-dev` (by default `/home/user/Code/.workspaces/integration-dev`; override with
-`--workspace`). The first merge creates the bookmark from `integration` and creates this
+`integration-dev` (by default a sibling `.workspaces/integration-dev` directory; override with
+`--workspace`). When invoked from a workspace under `.workspaces`, the default is placed beside
+that directory. The first merge creates the bookmark from `integration` and creates this
 workspace. Each submission is merged with the current lane tip under the repository integration
 lock. Descendants fast-forward; sibling candidates create a JJ merge commit. The command rejects
 ambiguous ancestry. If the merge conflicts, it leaves the candidate in the `integration-dev`

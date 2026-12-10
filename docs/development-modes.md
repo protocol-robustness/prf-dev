@@ -34,9 +34,10 @@ prf-dev merge --repo /path/to/prf-jj-workspace --source-ref <ref> \
 ```
 
 The operation maintains both the `integration-dev` bookmark and a dedicated JJ workspace named
-`integration-dev`. By default its directory is `/home/user/Code/.workspaces/integration-dev`;
-pass `--workspace` to select another location. The first merge creates the bookmark at `integration`
-and creates the workspace. Each submission is merged with the current lane tip: descendants
+`integration-dev`. By default it uses a sibling `.workspaces/integration-dev` directory, backing
+out of an existing `.workspaces` directory when invoked from another workspace; pass `--workspace`
+to select another location. The first merge creates the bookmark at `integration` and creates the
+workspace. Each submission is merged with the current lane tip: descendants
 fast-forward, while sibling candidates create a JJ merge commit. On conflict, the merge remains
 in that workspace for resolution; rerun the command after resolving to advance the bookmark. The
 command writes a local revision-bound receipt
