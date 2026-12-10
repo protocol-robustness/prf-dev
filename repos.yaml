@@ -1,14 +1,23 @@
 {
   "schema": "prf-dev-repository-catalog.v1",
   "repositories": {
-    "prf-dev": {"remote": "https://github.com/protocol-robustness/prf-dev.git", "authority": "workspace snapshots and cross-repository provenance tooling", "profile": "core"},
-    "protocol-robustness-framework": {"remote": "https://github.com/protocol-robustness/protocol-robustness-framework.git", "authority": "PRF protocols, simulations, and canonical evidence rules", "profile": "core"},
-    "prf-sew-model-extensions": {"remote": "https://github.com/Sew-Protocol/prf-sew-model-extensions.git", "authority": "Sew model and runner adapters over PRF-owned runtime packages", "profile": "core"},
-    "prf-notebooks": {"remote": "https://github.com/protocol-robustness/prf-notebooks.git", "authority": "Clerk notebook registry, dependency setup, and hosting", "profile": "core"},
-    "prf-canonical": {"remote": "https://github.com/protocol-robustness/prf-canonical.git", "authority": "canonical binary artifact encoding", "profile": "core"},
-    "prf-coprocessor": {"remote": "https://github.com/protocol-robustness/prf-coprocessor.git", "authority": "proving implementation and toolchain", "profile": "proving"},
-    "prf-evm": {"remote": "https://github.com/protocol-robustness/prf-evm.git", "authority": "PRF contract implementations", "profile": "evm"},
-    "protocol-deployments": {"remote": "https://github.com/protocol-robustness/protocol-deployments.git", "authority": "deployment configuration, execution, and deployment verification", "profile": "evm"},
+    "prf-dev": {"remote": "https://github.com/protocol-robustness/prf-dev.git", "authority": "workspace snapshots and cross-repository provenance tooling", "priority": "P0", "scope": "investigation", "profile": "core"},
+    "protocol-robustness-framework": {"remote": "https://github.com/protocol-robustness/protocol-robustness-framework.git", "authority": "PRF protocols, simulations, and canonical evidence rules", "priority": "P0", "profile": "core"},
+    "prf-sew-model-extensions": {"remote": "https://github.com/Sew-Protocol/prf-sew-model-extensions.git", "authority": "Sew model and runner adapters over PRF-owned runtime packages", "priority": "P0", "scope": "supporting-dependency", "profile": "core"},
+    "prf-notebooks": {"remote": "https://github.com/protocol-robustness/prf-notebooks.git", "authority": "Clerk notebook registry, dependency setup, and hosting", "priority": "P0", "profile": "core"},
+    "prf-canonical": {"remote": "https://github.com/protocol-robustness/prf-canonical.git", "authority": "canonical binary artifact encoding", "priority": "P0", "profile": "core"},
+    "prf-pro-rata-allocation": {"remote": "https://github.com/protocol-robustness/prf-pro-rata-allocation.git", "authority": "canonical pro-rata allocation engine", "priority": "P0", "profile": "core"},
+    "prf-capital-lifecycle": {"remote": "https://github.com/protocol-robustness/prf-capital-lifecycle.git", "authority": "capital lifecycle transition kernel", "priority": "P0", "profile": "core"},
+    "prf-clean-room": {"remote": "https://github.com/protocol-robustness/prf-clean-room.git", "authority": "independent research verification notebooks", "priority": "P1", "profile": "core"},
+    "prf-site": {"remote": "https://github.com/protocol-robustness/prf-site.git", "authority": "PRF visitor site and route composition", "priority": "P0", "profile": "core"},
+    "prf-network-dag-learning": {"remote": "https://github.com/protocol-robustness/prf-network-dag-learning.git", "authority": "network DAG and checkpoint research", "priority": "P2", "profile": "core"},
+    "prf-extensions": {"remote": "https://github.com/protocol-robustness/prf-extensions.git", "authority": "extension capabilities and domain packages", "priority": "P1", "profile": "optional"},
+    "prf-coprocessor": {"remote": "https://github.com/protocol-robustness/prf-coprocessor.git", "authority": "proving implementation and toolchain", "priority": "P1", "profile": "proving"},
+    "prf-effect-transition-contract": {"remote": "https://github.com/protocol-robustness/prf-effect-transition-contract.git", "authority": "effect-transition contract research", "priority": "P1", "profile": "optional"},
+    "prf-ratification-demo": {"remote": "https://github.com/protocol-robustness/prf-ratification-demo.git", "authority": "research ratification demonstration", "priority": "P1", "profile": "optional"},
+    "prf-evm": {"remote": "https://github.com/protocol-robustness/prf-evm.git", "authority": "PRF contract implementations", "priority": "P0", "profile": "evm"},
+    "prf-pro-rata-evm": {"remote": "https://github.com/protocol-robustness/prf-pro-rata-evm.git", "authority": "pro-rata EVM integration and demo contracts", "priority": "P0", "profile": "evm"},
+    "protocol-deployments": {"remote": "https://github.com/protocol-robustness/protocol-deployments.git", "authority": "deployment configuration, execution, and deployment verification", "priority": "P0", "profile": "evm"},
     "symphony": {"remote": "https://github.com/openai/symphony.git", "authority": "agent orchestration and runtime workflow", "profile": "optional"}
   }
 }

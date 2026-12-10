@@ -10,5 +10,9 @@
     {"executable": "forge", "required": true},
     {"executable": "anvil", "required": true}
   ],
-  "repository_contracts": {"protocol-deployments": ["package.json", "package-lock.json", "foundry.toml"]}
+  "repository_contracts": {
+    "prf-evm": ["foundry.toml", "package.json", "package-lock.json"],
+    "prf-pro-rata-evm": ["foundry.toml"],
+    "protocol-deployments": ["package.json", "pnpm-lock.yaml"]
+  }
 }

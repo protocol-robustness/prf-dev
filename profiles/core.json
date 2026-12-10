@@ -16,7 +16,12 @@
     "prf-dev": ["pyproject.toml"],
     "protocol-robustness-framework": ["deps.edn"],
     "prf-sew-model-extensions": ["deps.edn"],
-    "prf-notebooks": ["deps.edn"]
+    "prf-notebooks": ["deps.edn"],
+    "prf-pro-rata-allocation": ["Cargo.toml", "clj/deps.edn"],
+    "prf-capital-lifecycle": ["rust/Cargo.toml", "clj/deps.edn"],
+    "prf-clean-room": ["deps.edn"],
+    "prf-site": ["package.json", "pnpm-lock.yaml"],
+    "prf-network-dag-learning": ["deps.edn"]
   },
   "optional_repository_contracts": {
     "symphony": ["elixir/mise.toml", "elixir/mix.lock"],
